@@ -1,4 +1,5 @@
-// BatteryTray — Windows 托盘电量：上=鼠标(VK M3 HID 0xC2)，下=手柄(XInput)。
+// BatteryTray — 屏幕悬浮电量条（英伟达 overlay 风格）：左横条=鼠标(VK M3 HID 0xC2)，右横条=手柄(XInput)。
+// 不进托盘；置顶无边框分层窗口，可拖拽移动（位置记忆），左键单击=重试连接，右键=菜单。
 // 右键菜单仅：设置 / 重启软件 / 退出 / 开机自启动。
 // 编译（Windows 自带 .NET Framework 4.8 的 csc，零依赖）：
 //   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /optimize+
@@ -9,6 +10,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -25,11 +27,109 @@ static class Program
     }
 }
 
+// ---------- 悬浮窗：置顶、无边框、per-pixel 透明、不抢焦点 ----------
+class Overlay : Form
+{
+    const int WS_EX_LAYERED = 0x00080000;
+    const int WS_EX_TOOLWINDOW = 0x00000080;
+    const int WS_EX_NOACTIVATE = 0x08000000;
+
+    public Action LeftClick;
+    public Action<Point> RightClick;
+    public Action Moved;
+
+    Point downPt, winPt;
+    bool dragging, down;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams cp = base.CreateParams;
+            cp.ExStyle |= WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            return cp;
+        }
+    }
+
+    public Overlay()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left) { down = true; dragging = false; downPt = Cursor.Position; winPt = Location; }
+        base.OnMouseDown(e);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (down)
+        {
+            int dx = Cursor.Position.X - downPt.X, dy = Cursor.Position.Y - downPt.Y;
+            if (!dragging && (dx * dx + dy * dy) > 9) dragging = true;
+            if (dragging) { Location = new Point(winPt.X + dx, winPt.Y + dy); Invalidate(); }
+        }
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left && down)
+        {
+            down = false;
+            if (dragging) { if (Moved != null) Moved(); }
+            else if (LeftClick != null) LeftClick();
+        }
+        else if (e.Button == MouseButtons.Right && RightClick != null)
+            RightClick(e.Location);
+        base.OnMouseUp(e);
+    }
+
+    // 用 per-pixel alpha 更新内容与位置
+    public void SetBitmap(Bitmap bmp, int x, int y)
+    {
+        Bounds = new Rectangle(x, y, bmp.Width, bmp.Height);
+        IntPtr screenDc = GetDC(IntPtr.Zero);
+        IntPtr memDc = CreateCompatibleDC(screenDc);
+        IntPtr hBmp = bmp.GetHbitmap(Color.FromArgb(0));
+        IntPtr oldBmp = SelectObject(memDc, hBmp);
+        POINT dst = new POINT(); dst.x = x; dst.y = y;
+        POINT src = new POINT(); src.x = 0; src.y = 0;
+        SIZE size = new SIZE(); size.cx = bmp.Width; size.cy = bmp.Height;
+        BLENDFUNCTION bf = new BLENDFUNCTION();
+        bf.BlendOp = 0; bf.BlendFlags = 0; bf.SourceConstantAlpha = 255; bf.AlphaFormat = 1;
+        UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref bf, 2);
+        SelectObject(memDc, oldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(memDc);
+        ReleaseDC(IntPtr.Zero, screenDc);
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+        IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
+}
+
 class App : ApplicationContext
 {
     const string APP = "BatteryTray";
 
-    NotifyIcon tray;
+    Overlay ov;
     ContextMenuStrip menu;
     Thread mouseThread;
     volatile bool stop;
@@ -37,21 +137,25 @@ class App : ApplicationContext
     int mousePct = -1;   // -1 = 未知
     int padPct = -1;
     int interval = 60;   // 秒
+    int posX = -1, posY = -1;   // 悬浮窗位置记忆（-1=默认左上）
     System.Windows.Forms.Timer uiTimer;
     System.Windows.Forms.Timer padTimer;
-    IntPtr lastIcon = IntPtr.Zero;
+    int shownM = -2, shownP = -2;
 
     public App()
     {
         LoadCfg();
-        tray = new NotifyIcon();
-        tray.Visible = true;
+        ov = new Overlay();
+        ov.LeftClick += delegate { wantReconnect = true; PollPad(); };
+        ov.RightClick += delegate(Point p) { menu.Show(ov, p); };
+        ov.Moved += delegate { posX = ov.Left; posY = ov.Top; SaveCfg(); };
         BuildMenu();
+        ov.Show();
         RefreshIcon(true);
 
         uiTimer = new System.Windows.Forms.Timer();
         uiTimer.Interval = 1000;
-        uiTimer.Tick += delegate { RefreshIcon(false); PromoteTray(); };
+        uiTimer.Tick += delegate { RefreshIcon(false); };
         uiTimer.Start();
 
         padTimer = new System.Windows.Forms.Timer();
@@ -65,105 +169,44 @@ class App : ApplicationContext
         mouseThread.Start();
     }
 
-    // 常驻显示：Win11 把第三方托盘图标收进溢出区，需在 NotifyIconSettings 中
-    // 将本程序图标设为 IsPromoted=1（等同设置里的“其他系统托盘图标→始终显示”）。
-    DateTime lastPromote = DateTime.MinValue;
-    void PromoteTray()
-    {
-        if ((DateTime.Now - lastPromote).TotalSeconds < 60) return;
-        lastPromote = DateTime.Now;
-        try
-        {
-            using (RegistryKey root = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings", true))
-            {
-                if (root == null) return;
-                string self = Application.ExecutablePath;
-                foreach (string name in root.GetSubKeyNames())
-                {
-                    try
-                    {
-                        using (RegistryKey k = root.OpenSubKey(name, true))
-                        {
-                            if (k == null) continue;
-                            string ep = k.GetValue("ExecutablePath") as string;
-                            if (ep != null && string.Equals(ep.Trim('"'), self, StringComparison.OrdinalIgnoreCase))
-                                k.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
-                        }
-                    }
-                    catch { }
-                }
-            }
-        }
-        catch { }
-    }
-
-    // ---------- 托盘图标：两条电量 ----------
-    static Color BarColor(int pct)
-    {
-        if (pct > 75) return Color.FromArgb(22, 163, 74);
-        if (pct > 50) return Color.FromArgb(234, 179, 8);
-        if (pct > 25) return Color.FromArgb(245, 158, 11);
-        return Color.FromArgb(220, 38, 38);
-    }
-
+    // ---------- 绘制：深色半透明圆角底 + 左右两条横条（英伟达 overlay 风格） ----------
     void RefreshIcon(bool force)
     {
         if (!force && mousePct == shownM && padPct == shownP) return;
         shownM = mousePct; shownP = padPct;
-        // 自动调节：1080p@100% 下长条 64px，随系统 DPI 等比缩放
+        // 自动调节：1080p@100% 下单条横条 64px 长，随系统 DPI 等比缩放
         float s;
         using (Graphics m = Graphics.FromHwnd(IntPtr.Zero)) s = m.DpiX / 96f;
-        int pad = (int)(4 * s), len = (int)(64 * s), bh = (int)(10 * s), gap = (int)(6 * s);
-        int W = len + pad * 2, H = bh * 2 + gap + pad * 2;
-        Bitmap bmp = new Bitmap(W, H);
+        int len = (int)(64 * s), bh = (int)(10 * s), gap = (int)(10 * s), pad = (int)(10 * s);
+        int W = len * 2 + gap + pad * 2, H = bh + pad * 2;
+        Bitmap bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
         using (Graphics g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath bg = RoundRect(0, 0, W - 1, H - 1, (int)(6 * s)))
+            using (SolidBrush bb = new SolidBrush(Color.FromArgb(165, 14, 16, 20)))
+                g.FillPath(bb, bg);
             DrawBar(g, pad, pad, len, bh, mousePct);
-            DrawBar(g, pad, pad + bh + gap, len, bh, padPct);
+            DrawBar(g, pad + len + gap, pad, len, bh, padPct);
         }
-        IntPtr h = bmp.GetHicon();
-        tray.Icon = Icon.FromHandle(h);
-        if (lastIcon != IntPtr.Zero) DestroyIcon(lastIcon);
-        lastIcon = h;
-        tray.Text = "鼠标 " + Fmt(mousePct) + " · 手柄 " + Fmt(padPct);
+        int x = posX, y = posY;
+        if (x < 0 || y < 0)
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            x = wa.Left + 12; y = wa.Top + 12;
+        }
+        ov.SetBitmap(bmp, x, y);
+        bmp.Dispose();
         CheckWarn();
     }
 
-    // 低电量通知：≤25% 弹一次系统通知，充回 25% 以上后重新武装
-    bool mouseWarned = false, padWarned = false;
-    void CheckWarn()
-    {
-        if (mousePct >= 0 && mousePct <= 25)
-        {
-            if (!mouseWarned)
-            {
-                mouseWarned = true;
-                try { tray.ShowBalloonTip(6000, "鼠标电量低", "VK M3 电量剩余 " + mousePct + "%，请及时充电", ToolTipIcon.Warning); } catch { }
-            }
-        }
-        else if (mousePct > 25) mouseWarned = false;
-        if (padPct >= 0 && padPct <= 25)
-        {
-            if (!padWarned)
-            {
-                padWarned = true;
-                try { tray.ShowBalloonTip(6000, "手柄电量低", "手柄电量剩余 " + padPct + "%，请及时充电", ToolTipIcon.Warning); } catch { }
-            }
-        }
-        else if (padPct > 25) padWarned = false;
-    }
-    int shownM = -2, shownP = -2;
-
-    static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
-
-    // 自然横条：半透明白底槽 + 按比例白色填充（无描边无凸头，尺寸由 DPI 换算）
+    // 横条：半透明白底槽 + 按比例白色填充（左=鼠标，右=手柄）
     static void DrawBar(Graphics g, int x, int y, int len, int h, int pct)
     {
         int r = h / 2;
         using (GraphicsPath track = RoundRect(x, y, len, h, r))
-        using (SolidBrush dim = new SolidBrush(Color.FromArgb(80, 255, 255, 255)))
+        using (SolidBrush dim = new SolidBrush(Color.FromArgb(85, 255, 255, 255)))
             g.FillPath(dim, track);
         if (pct < 0) return;
         int w = len * pct / 100;
@@ -176,6 +219,8 @@ class App : ApplicationContext
     static GraphicsPath RoundRect(int x, int y, int w, int h, int r)
     {
         GraphicsPath p = new GraphicsPath();
+        if (r < 1) r = 1;
+        if (r * 2 > h) r = h / 2;
         p.AddArc(x, y, r * 2, r * 2, 180, 90);
         p.AddArc(x + w - r * 2, y, r * 2, r * 2, 270, 90);
         p.AddArc(x + w - r * 2, y + h - r * 2, r * 2, r * 2, 0, 90);
@@ -183,6 +228,36 @@ class App : ApplicationContext
         p.CloseFigure();
         return p;
     }
+
+    // ---------- 低电量提示：overlay 上方弹出小窗，6 秒自动消失 ----------
+    bool mouseWarned = false, padWarned = false;
+    Toast toast;
+    void CheckWarn()
+    {
+        if (mousePct >= 0 && mousePct <= 25)
+        {
+            if (!mouseWarned) { mouseWarned = true; ShowToast("鼠标电量低：剩余 " + mousePct + "%，请及时充电"); }
+        }
+        else if (mousePct > 25) mouseWarned = false;
+        if (padPct >= 0 && padPct <= 25)
+        {
+            if (!padWarned) { padWarned = true; ShowToast("手柄电量低：剩余 " + padPct + "%，请及时充电"); }
+        }
+        else if (padWarned && padPct > 25) padWarned = false;
+    }
+
+    void ShowToast(string text)
+    {
+        try
+        {
+            if (toast != null && !toast.IsDisposed) toast.Close();
+            toast = new Toast(text, ov.Left, ov.Top);
+            toast.Show();
+        }
+        catch { }
+    }
+
+    static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
 
     // ---------- 菜单 ----------
     void BuildMenu()
@@ -196,13 +271,6 @@ class App : ApplicationContext
         auto.Checked = GetAuto();
         auto.CheckedChanged += delegate { SetAuto(auto.Checked); };
         menu.Items.Add(auto);
-        tray.ContextMenuStrip = menu;
-        tray.DoubleClick += delegate { ShowSettings(); };
-        // 左键点击 = 立即重试自动连接（鼠标重枚举 + 手柄 XInput 重询）
-        tray.MouseClick += delegate(object s, MouseEventArgs e)
-        {
-            if (e.Button == MouseButtons.Left) { wantReconnect = true; PollPad(); }
-        };
     }
 
     void ShowSettings()
@@ -240,7 +308,7 @@ class App : ApplicationContext
     void ExitApp()
     {
         stop = true;
-        tray.Visible = false;
+        try { if (ov != null) ov.Close(); } catch { }
         Application.Exit();
         Environment.Exit(0);
     }
@@ -288,8 +356,11 @@ class App : ApplicationContext
             foreach (string line in lines)
             {
                 int eq = line.IndexOf('=');
-                if (eq > 0 && line.Substring(0, eq).Trim() == "interval")
-                    int.TryParse(line.Substring(eq + 1).Trim(), out interval);
+                if (eq <= 0) continue;
+                string k = line.Substring(0, eq).Trim(), v = line.Substring(eq + 1).Trim();
+                if (k == "interval") int.TryParse(v, out interval);
+                else if (k == "x") int.TryParse(v, out posX);
+                else if (k == "y") int.TryParse(v, out posY);
             }
         }
         catch { }
@@ -297,7 +368,7 @@ class App : ApplicationContext
 
     void SaveCfg()
     {
-        try { File.WriteAllText(CfgPath(), "interval=" + interval); } catch { }
+        try { File.WriteAllText(CfgPath(), "interval=" + interval + "\nx=" + posX + "\ny=" + posY); } catch { }
     }
 
     void Nap(int ms)
@@ -369,25 +440,25 @@ class App : ApplicationContext
     // 返回：>0 读取字节数，0 超时，-1 错误
     int ReadTimeout(IntPtr h, byte[] buf, int ms)
     {
-        OVERLAPPED ov = new OVERLAPPED();
-        ov.hEvent = CreateEvent(IntPtr.Zero, true, false, null);
-        if (ov.hEvent == IntPtr.Zero) return -1;
+        OVERLAPPED ov2 = new OVERLAPPED();
+        ov2.hEvent = CreateEvent(IntPtr.Zero, true, false, null);
+        if (ov2.hEvent == IntPtr.Zero) return -1;
         try
         {
             int n;
-            bool ok = ReadFile(h, buf, buf.Length, out n, ref ov);
+            bool ok = ReadFile(h, buf, buf.Length, out n, IntPtr.Zero);
             if (!ok)
             {
                 int err = Marshal.GetLastWin32Error();
                 if (err != 997) return -1;
-                uint r = WaitForSingleObject(ov.hEvent, (uint)ms);
+                uint r = WaitForSingleObject(ov2.hEvent, (uint)ms);
                 if (r == 258) { CancelIoEx(h, IntPtr.Zero); return 0; }
                 if (r != 0) return -1;
             }
-            if (!GetOverlappedResult(h, ref ov, out n, false)) return -1;
+            if (!GetOverlappedResult(h, ref ov2, out n, false)) return -1;
             return n;
         }
-        finally { CloseHandle(ov.hEvent); }
+        finally { CloseHandle(ov2.hEvent); }
     }
 
     static List<string> EnumMousePaths(string good)
@@ -505,7 +576,37 @@ class App : ApplicationContext
     static extern IntPtr CreateEvent(IntPtr sa, bool manualReset, bool initialState, string name);
     [DllImport("kernel32")]
     static extern uint WaitForSingleObject(IntPtr h, uint ms);
-    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
     [DllImport("xinput1_4.dll")]
     static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
+}
+
+// 低电量小弹窗：overlay 上方，6 秒自动消失
+class Toast : Form
+{
+    System.Windows.Forms.Timer t;
+    public Toast(string text, int x, int y)
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        BackColor = Color.FromArgb(24, 26, 32);
+        ForeColor = Color.White;
+        Label lbl = new Label();
+        lbl.Text = text;
+        lbl.AutoSize = true;
+        lbl.Padding = new Padding(10, 7, 10, 7);
+        Controls.Add(lbl);
+        ClientSize = lbl.PreferredSize;
+        Rectangle wa = Screen.FromPoint(new Point(x, y)).WorkingArea;
+        int px = x;
+        if (px + Width > wa.Right) px = wa.Right - Width;
+        int py = y - Height - 8;
+        if (py < wa.Top) py = y + 40;
+        Location = new Point(px, py);
+        t = new System.Windows.Forms.Timer();
+        t.Interval = 6000;
+        t.Tick += delegate { t.Stop(); Close(); };
+        t.Start();
+    }
 }
