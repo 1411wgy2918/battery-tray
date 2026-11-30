@@ -144,6 +144,7 @@ class App : ApplicationContext
 
     public App()
     {
+        Log("===== BatteryTray 启动 =====");
         LoadCfg();
         ov = new Overlay();
         ov.LeftClick += delegate { wantReconnect = true; PollPad(); };
@@ -431,26 +432,35 @@ class App : ApplicationContext
     {
         battery = -1; charging = false; devId = "";
         List<string> paths = EnumMousePaths();
+        Log("鼠标查询开始，候选接口 " + paths.Count + " 个");
         foreach (string path in paths)
         {
             if (stop) return false;
             IntPtr h = OpenQuiet(path);
-            if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) { Log("打开失败: " + path); continue; }
             try
             {
                 HIDP_CAPS caps;
-                if (!GetCaps(h, out caps) || caps.OutputReportByteLength != 33) continue;
+                if (!GetCaps(h, out caps)) { Log("GetCaps 失败: " + path); continue; }
+                Log("caps usagePage=0x" + caps.UsagePage.ToString("X4") + " usage=0x" + caps.Usage.ToString("X4")
+                    + " out=" + caps.OutputReportByteLength + " in=" + caps.InputReportByteLength + " feat=" + caps.FeatureReportByteLength);
+                if (caps.OutputReportByteLength != 33) continue;
                 int inLen = caps.InputReportByteLength > 0 ? caps.InputReportByteLength : 33;
                 byte[] buf = new byte[inLen];
                 for (int d = 0; d < 8; d++) if (ReadTimeout(h, buf, 0) <= 0) break;   // 排空积压
                 byte[] q = new byte[33];
                 q[0] = 0x00; q[1] = 0x10;
                 int w;
-                if (!WriteFile(h, q, 33, out w, IntPtr.Zero)) continue;
+                if (!WriteFile(h, q, 33, out w, IntPtr.Zero))
+                {
+                    Log("WriteFile 失败 err=" + Marshal.GetLastWin32Error());
+                    continue;
+                }
                 for (int attempt = 0; attempt < 4 && !stop; attempt++)
                 {
                     int n = ReadTimeout(h, buf, 320);
-                    if (n <= 0) continue;
+                    if (n <= 0) { Log("读超时/错误 attempt=" + attempt + " ret=" + n); continue; }
+                    Log("RX[" + n + "]: " + Hex(buf, n));
                     int ci = -1;
                     for (int i = 0; i < 3 && i + 13 < n; i++)
                         if (buf[i] == 0x10 && buf[i + 1] == 0x00) { ci = i; break; }
@@ -464,21 +474,48 @@ class App : ApplicationContext
                         for (int k = 0; k < 4; k++) cs[k] = (char)buf[ci + 4 + k];
                         devId = new string(cs).Trim('\0', ' ');
                     }
+                    Log("解析成功 dev=" + devId + " 电量=" + battery + "% 充电=" + charging);
                     return true;
                 }
             }
-            catch { }
+            catch (Exception ex) { Log("异常: " + ex.Message); }
             finally { CloseHandle(h); }
         }
+        Log("鼠标查询未获得电量");
         return false;
     }
 
-    // 优先 0 访问权限打开（免疫系统独占锁，Feature/Report 查询仍可用），失败退 R/W
+    static string Hex(byte[] b, int n)
+    {
+        System.Text.StringBuilder sb = new System.Text.StringBuilder();
+        int max = n < 20 ? n : 20;
+        for (int i = 0; i < max; i++) sb.Append(b[i].ToString("X2")).Append(' ');
+        return sb.ToString().TrimEnd();
+    }
+
+    static readonly object logLock = new object();
+    static void Log(string msg)
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), APP);
+            Directory.CreateDirectory(dir);
+            string p = Path.Combine(dir, "debug.log");
+            lock (logLock) File.AppendAllText(p, DateTime.Now.ToString("HH:mm:ss.fff ") + msg + "\n");
+        }
+        catch { }
+    }
+
+    // 输出报告需要写权限：优先 GENERIC_READ|GENERIC_WRITE；被独占锁拒绝时退 0 权限
     static IntPtr OpenQuiet(string path)
     {
-        IntPtr h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
         if (h == IntPtr.Zero || h == new IntPtr(-1))
-            h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        {
+            int err = Marshal.GetLastWin32Error();
+            Log("OpenQuiet RW 失败 err=" + err + " path=" + path);
+            h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        }
         return h;
     }
 
@@ -517,9 +554,13 @@ class App : ApplicationContext
                     string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
                     if (path == null) continue;
                     string lower = path.ToLowerInvariant();
-                    bool match = (lower.Contains("vid_249a") && lower.Contains("pid_5c2f"))
-                              || (lower.Contains("vid_248a") && (lower.Contains("pid_5d2e") || lower.Contains("pid_5e2e") || lower.Contains("pid_5c2f")));
-                    if (match) result.Add(path);
+                    // 放宽：任何 VID 248A/249A 接口都试（PID 各固件不一：5C2E/5C2F/5D2E/5E2E），
+                    // 真正通道由 OutputReportByteLength==33 判定
+                    if (lower.Contains("vid_249a") || lower.Contains("vid_248a"))
+                    {
+                        result.Add(path);
+                        Log("候选接口: " + path);
+                    }
                 }
                 finally { Marshal.FreeHGlobal(detail); }
             }
@@ -553,19 +594,25 @@ class App : ApplicationContext
         finally { CloseHandle(ov2.hEvent); }
     }
 
-    // ---------- 手柄电量（XInput） ----------
+    // ---------- 手柄电量（XInput，1_4 优先、1_3 兜底） ----------
+    bool xinputLogged = false;
     void PollPad()
     {
         XINPUT_BATTERY_INFORMATION info;
         for (int slot = 0; slot < 4; slot++)
         {
-            if (XInputGetBatteryInformation(slot, 0, out info) == 0)
+            int r = -1;
+            try { r = XInputGetBatteryInformation(slot, 0, out info); }
+            catch
             {
-                if (info.BatteryType >= 3 && info.BatteryType <= 6 && info.BatteryLevel <= 4)
-                {
-                    padPct = info.BatteryLevel * 25;
-                    return;
-                }
+                try { r = XInputGetBatteryInformation13(slot, 0, out info); }
+                catch { if (!xinputLogged) { xinputLogged = true; Log("XInput 1_4/1_3 均不可用"); } return; }
+            }
+            if (r == 0 && info.BatteryType >= 3 && info.BatteryType <= 6 && info.BatteryLevel <= 4)
+            {
+                padPct = info.BatteryLevel * 25;
+                if (!xinputLogged) { xinputLogged = true; Log("手柄电量 slot=" + slot + " type=" + info.BatteryType + " level=" + info.BatteryLevel); }
+                return;
             }
         }
         padPct = -1;
@@ -654,6 +701,8 @@ class App : ApplicationContext
     static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("xinput1_4.dll")]
     static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
+    [DllImport("xinput1_3.dll", EntryPoint = "XInputGetBatteryInformation")]
+    static extern int XInputGetBatteryInformation13(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
 }
 
 // 低电量小弹窗：overlay 上方，6 秒自动消失
