@@ -97,17 +97,15 @@ class App : ApplicationContext
 
     static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
 
-    // 笔记本电池式长条：圆角描边 + 右侧正极凸头 + 按比例填充
+    // 纯色长条：无描边、无正极凸头；半透明底槽 + 按比例彩色填充
     static void DrawBar(Graphics g, int y, int pct)
     {
-        using (Pen pen = new Pen(Color.FromArgb(235, 255, 255, 255), 1))
-        using (GraphicsPath outline = RoundRect(2, y, 55, 10, 4))
-            g.DrawPath(pen, outline);
-        using (SolidBrush nub = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
-            g.FillRectangle(nub, 58, y + 3, 3, 4);
+        using (GraphicsPath track = RoundRect(2, y, 55, 10, 4))
+        using (SolidBrush dim = new SolidBrush(Color.FromArgb(90, 255, 255, 255)))
+            g.FillPath(dim, track);
         if (pct < 0) return;
-        int w = 1 + 51 * pct / 100;
-        using (GraphicsPath fill = RoundRect(4, y + 2, w, 6, 3))
+        int w = 1 + 53 * pct / 100;
+        using (GraphicsPath fill = RoundRect(2, y, w, 10, 4))
         using (SolidBrush br = new SolidBrush(BarColor(pct)))
             g.FillPath(br, fill);
     }
