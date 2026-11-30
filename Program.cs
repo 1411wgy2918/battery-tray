@@ -1,4 +1,4 @@
-// BatteryTray — 屏幕悬浮电量条（英伟达 overlay 风格）：左横条=鼠标(VK M3 HID 0xC2)，右横条=手柄(XInput)。
+// BatteryTray — 屏幕悬浮电量条（英伟达 overlay 风格）：左横条=鼠标(VK M3 0x10 同步查询)，右横条=手柄(XInput)。
 // 不进托盘；置顶无边框分层窗口，可拖拽移动（位置记忆），左键单击=重试连接，右键=菜单。
 // 右键菜单仅：设置 / 重启软件 / 退出 / 开机自启动。
 // 编译（Windows 自带 .NET Framework 4.8 的 csc，零依赖）：
@@ -371,6 +371,9 @@ class App : ApplicationContext
                 if (k == "interval") int.TryParse(v, out interval);
                 else if (k == "x") int.TryParse(v, out posX);
                 else if (k == "y") int.TryParse(v, out posY);
+                else if (k == "mouse") { int m = -1; if (int.TryParse(v, out m) && m >= 0) mousePct = m; }
+                else if (k == "real") int.TryParse(v, out lastReal);
+                else if (k == "dev") mouseDev = v;
             }
         }
         catch { }
@@ -378,7 +381,12 @@ class App : ApplicationContext
 
     void SaveCfg()
     {
-        try { File.WriteAllText(CfgPath(), "interval=" + interval + "\nx=" + posX + "\ny=" + posY); } catch { }
+        try
+        {
+            File.WriteAllText(CfgPath(), "interval=" + interval + "\nx=" + posX + "\ny=" + posY
+                + "\nmouse=" + mousePct + "\nreal=" + lastReal + "\ndev=" + mouseDev);
+        }
+        catch { }
     }
 
     void Nap(int ms)
@@ -392,59 +400,133 @@ class App : ApplicationContext
         }
     }
 
-    // ---------- 鼠标电量（HID 0xC2，多接口轮询） ----------
-    string goodPath;   // 上次有应答的接口路径，优先重试
+    // ---------- 鼠标电量（VK M3 / XCTECH 接收器 0x10 同步查询） ----------
+    // 协议来源：Ferris-echo/FerrisPulse AcerDeviceHelper 实测（dev_id M220=VK M3 Lite）：
+    //   通道 = OutputReportByteLength==33 的接口（本机厂商集合 UsagePage=0x0001/0x0000，非 0xFF01）
+    //   TX: 00 10 00 00...(33B)  RX: 命令回显 idx+12=充电标志, idx+13=电量%
+    //   充电时 [13]=100 是哨兵值，展示用最近一次非充电实测值。
+    string mouseDev = "";
+    int lastReal = -1;   // 最近一次非充电状态实测电量
     void MouseLoop()
     {
         while (!stop)
         {
-            List<string> paths = EnumMousePaths(goodPath);
-            if (paths.Count == 0) { Nap(5000); continue; }
-            bool sticky = false;
-            foreach (string path in paths)
+            int b; bool chg; string dev;
+            if (QueryMouse(out b, out chg, out dev))
             {
-                if (stop) return;
-                if (TryPath(path)) { goodPath = path; sticky = true; break; }
+                mouseDev = dev;
+                if (chg && b == 100 && lastReal >= 0) mousePct = lastReal;
+                else
+                {
+                    mousePct = b;
+                    if (!chg) lastReal = b;
+                }
+                SaveCfg();
             }
-            if (!stop) Nap(sticky ? 2000 : 5000);
+            Nap(interval * 1000);
         }
     }
 
-    // 打开接口读取：25 秒无任何数据视为非厂方接口 → 换下一个；
-    // 一旦有应答（0x10 回包）则认定接口正确，最长驻留 10 分钟等 0xC2。
-    bool TryPath(string path)
+    bool QueryMouse(out int battery, out bool charging, out string devId)
     {
-        IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0x4000000, IntPtr.Zero);
-        if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
-        bool any = false;
+        battery = -1; charging = false; devId = "";
+        List<string> paths = EnumMousePaths();
+        foreach (string path in paths)
+        {
+            if (stop) return false;
+            IntPtr h = OpenQuiet(path);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
+            try
+            {
+                HIDP_CAPS caps;
+                if (!GetCaps(h, out caps) || caps.OutputReportByteLength != 33) continue;
+                int inLen = caps.InputReportByteLength > 0 ? caps.InputReportByteLength : 33;
+                byte[] buf = new byte[inLen];
+                for (int d = 0; d < 8; d++) if (ReadTimeout(h, buf, 0) <= 0) break;   // 排空积压
+                byte[] q = new byte[33];
+                q[0] = 0x00; q[1] = 0x10;
+                int w;
+                if (!WriteFile(h, q, 33, out w, IntPtr.Zero)) continue;
+                for (int attempt = 0; attempt < 4 && !stop; attempt++)
+                {
+                    int n = ReadTimeout(h, buf, 320);
+                    if (n <= 0) continue;
+                    int ci = -1;
+                    for (int i = 0; i < 3 && i + 13 < n; i++)
+                        if (buf[i] == 0x10 && buf[i + 1] == 0x00) { ci = i; break; }
+                    if (ci < 0) continue;
+                    charging = buf[ci + 12] != 0;
+                    battery = buf[ci + 13];
+                    if (battery <= 0 || battery > 100) { battery = -1; continue; }
+                    if (ci + 8 < n)
+                    {
+                        char[] cs = new char[4];
+                        for (int k = 0; k < 4; k++) cs[k] = (char)buf[ci + 4 + k];
+                        devId = new string(cs).Trim('\0', ' ');
+                    }
+                    return true;
+                }
+            }
+            catch { }
+            finally { CloseHandle(h); }
+        }
+        return false;
+    }
+
+    // 优先 0 访问权限打开（免疫系统独占锁，Feature/Report 查询仍可用），失败退 R/W
+    static IntPtr OpenQuiet(string path)
+    {
+        IntPtr h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == IntPtr.Zero || h == new IntPtr(-1))
+            h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        return h;
+    }
+
+    static bool GetCaps(IntPtr h, out HIDP_CAPS caps)
+    {
+        caps = new HIDP_CAPS();
+        IntPtr pre;
+        if (!HidD_GetPreparsedData(h, out pre) || pre == IntPtr.Zero) return false;
+        try { return HidP_GetCaps(pre, out caps) == 0; }
+        finally { HidD_FreePreparsedData(pre); }
+    }
+
+    static List<string> EnumMousePaths()
+    {
+        List<string> result = new List<string>();
+        Guid hidGuid;
+        HidD_GetHidGuid(out hidGuid);
+        IntPtr set = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, 0x12);
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return result;
         try
         {
-            byte[] q = new byte[33];
-            q[1] = 0x10;
-            int sum = 0;
-            for (int i = 5; i <= 31; i++) sum += q[i];
-            q[32] = (byte)(sum & 0xFF);
-            int w;
-            WriteFile(h, q, 33, out w, IntPtr.Zero);
-            byte[] buf = new byte[64];
-            while (!stop)
+            SP_DEVICE_INTERFACE_DATA ifd = new SP_DEVICE_INTERFACE_DATA();
+            ifd.cbSize = Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
+            for (int i = 0; i < 128; i++)
             {
-                int n = ReadTimeout(h, buf, any ? 600000 : 25000);
-                if (n <= 0) break;
-                any = true;
-                int off = -1;
-                if (n >= 4 && buf[0] == 0x00 && buf[1] == 0xC2) off = 1;
-                else if (n >= 3 && buf[0] == 0xC2) off = 0;
-                if (off >= 0)
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref hidGuid, i, ref ifd)) break;
+                int req = 0;
+                SetupDiGetDeviceInterfaceDetail(set, ref ifd, IntPtr.Zero, 0, ref req, IntPtr.Zero);
+                if (req <= 0) continue;
+                IntPtr detail = Marshal.AllocHGlobal(req);
+                try
                 {
-                    int pct = buf[off + 2];
-                    if (pct > 0 && pct <= 100) { mousePct = pct; return true; }
+                    Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 4);
+                    if (!SetupDiGetDeviceInterfaceDetail(set, ref ifd, detail, req, ref req, IntPtr.Zero))
+                        continue;
+                    string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
+                    if (path == null) continue;
+                    string lower = path.ToLowerInvariant();
+                    bool match = (lower.Contains("vid_249a") && lower.Contains("pid_5c2f"))
+                              || (lower.Contains("vid_248a") && (lower.Contains("pid_5d2e") || lower.Contains("pid_5e2e") || lower.Contains("pid_5c2f")));
+                    if (match) result.Add(path);
                 }
+                finally { Marshal.FreeHGlobal(detail); }
             }
         }
         catch { }
-        CloseHandle(h);
-        return any;
+        SetupDiDestroyDeviceInfoList(set);
+        return result;
     }
 
     // 返回：>0 读取字节数，0 超时，-1 错误
@@ -469,48 +551,6 @@ class App : ApplicationContext
             return n;
         }
         finally { CloseHandle(ov2.hEvent); }
-    }
-
-    static List<string> EnumMousePaths(string good)
-    {
-        List<string> prefer = new List<string>();
-        List<string> others = new List<string>();
-        Guid hidGuid;
-        HidD_GetHidGuid(out hidGuid);
-        IntPtr set = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, 0x12);
-        if (set == IntPtr.Zero || set == new IntPtr(-1)) return prefer;
-        try
-        {
-            SP_DEVICE_INTERFACE_DATA ifd = new SP_DEVICE_INTERFACE_DATA();
-            ifd.cbSize = Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
-            for (int i = 0; i < 64; i++)
-            {
-                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref hidGuid, i, ref ifd)) break;
-                int req = 0;
-                SetupDiGetDeviceInterfaceDetail(set, ref ifd, IntPtr.Zero, 0, ref req, IntPtr.Zero);
-                if (req <= 0) continue;
-                IntPtr detail = Marshal.AllocHGlobal(req);
-                try
-                {
-                    Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 4);
-                    if (!SetupDiGetDeviceInterfaceDetail(set, ref ifd, detail, req, ref req, IntPtr.Zero))
-                        continue;
-                    string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
-                    if (path == null) continue;
-                    if (path.IndexOf("VID_248A", StringComparison.OrdinalIgnoreCase) < 0
-                     && path.IndexOf("VID_249A", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    if (good != null && path == good) prefer.Insert(0, path);
-                    else if (path.IndexOf("mi_02", StringComparison.OrdinalIgnoreCase) >= 0
-                          || path.IndexOf("col02", StringComparison.OrdinalIgnoreCase) >= 0) prefer.Add(path);
-                    else others.Add(path);
-                }
-                finally { Marshal.FreeHGlobal(detail); }
-            }
-        }
-        catch { }
-        SetupDiDestroyDeviceInfoList(set);
-        prefer.AddRange(others);
-        return prefer;
     }
 
     // ---------- 手柄电量（XInput） ----------
@@ -542,6 +582,28 @@ class App : ApplicationContext
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    struct HIDP_CAPS
+    {
+        public ushort UsagePage;
+        public ushort Usage;
+        public ushort ReportID;
+        public ushort Opaque;
+        public ushort IsAbsolute;
+        public ushort UsesNullState;
+        public ushort UsesBitmap;
+        public ushort UsesIndexed;
+        public ushort Reserved0;
+        public ushort NumberInputValueCaps;
+        public ushort NumberOutputValueCaps;
+        public ushort NumberFeatureValueCaps;
+        public ushort InputReportByteLength;
+        public ushort OutputReportByteLength;
+        public ushort FeatureReportByteLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public ushort[] NumberReserved;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 2)] public ushort[] Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     struct XINPUT_BATTERY_INFORMATION
     {
         public byte BatteryType;
@@ -561,6 +623,10 @@ class App : ApplicationContext
     }
 
     [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid guid);
+    [DllImport("hid.dll", SetLastError = true)]
+    static extern bool HidD_GetPreparsedData(IntPtr h, out IntPtr preparsed);
+    [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr preparsed);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr preparsed, out HIDP_CAPS caps);
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr w, int f);
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
