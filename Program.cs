@@ -34,6 +34,7 @@ class App : ApplicationContext
     ContextMenuStrip menu;
     Thread mouseThread;
     volatile bool stop;
+    volatile bool wantReconnect;
     int mousePct = -1;   // -1 = 未知
     int padPct = -1;
     int interval = 60;   // 秒
@@ -136,6 +137,11 @@ class App : ApplicationContext
         menu.Items.Add(auto);
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += delegate { ShowSettings(); };
+        // 左键点击 = 立即重试自动连接（鼠标重枚举 + 手柄 XInput 重询）
+        tray.MouseClick += delegate(object s, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { wantReconnect = true; PollPad(); }
+        };
     }
 
     void ShowSettings()
@@ -233,13 +239,24 @@ class App : ApplicationContext
         try { File.WriteAllText(CfgPath(), "interval=" + interval); } catch { }
     }
 
+    void Nap(int ms)
+    {
+        int waited = 0;
+        while (!stop && waited < ms)
+        {
+            if (wantReconnect) { wantReconnect = false; return; }
+            Thread.Sleep(200);
+            waited += 200;
+        }
+    }
+
     // ---------- 鼠标电量（HID 0xC2） ----------
     void MouseLoop()
     {
         while (!stop)
         {
             IntPtr h = OpenMouse();
-            if (h == IntPtr.Zero) { Thread.Sleep(5000); continue; }
+            if (h == IntPtr.Zero) { Nap(5000); continue; }
             try
             {
                 byte[] q = new byte[33];
@@ -267,7 +284,7 @@ class App : ApplicationContext
             catch { }
             CloseHandle(h);
             int wait = interval * 1000;
-            Thread.Sleep(wait > 5000 ? wait : 5000);
+            Nap(wait > 5000 ? wait : 5000);
         }
     }
 
