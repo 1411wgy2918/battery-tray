@@ -33,7 +33,6 @@ class App : ApplicationContext
     NotifyIcon tray;
     ContextMenuStrip menu;
     Thread mouseThread;
-    IntPtr mouseThreadHandle;
     volatile bool stop;
     int mousePct = -1;   // -1 = 未知
     int padPct = -1;
@@ -64,7 +63,6 @@ class App : ApplicationContext
         mouseThread = new Thread(MouseLoop);
         mouseThread.IsBackground = true;
         mouseThread.Start();
-        mouseThreadHandle = mouseThread.Handle;
     }
 
     // ---------- 托盘图标：两条电量 ----------
@@ -80,13 +78,13 @@ class App : ApplicationContext
     {
         if (!force && mousePct == shownM && padPct == shownP) return;
         shownM = mousePct; shownP = padPct;
-        Bitmap bmp = new Bitmap(32, 32);
+        Bitmap bmp = new Bitmap(64, 32);
         using (Graphics g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            DrawBar(g, 8, mousePct);
-            DrawBar(g, 20, padPct);
+            DrawBar(g, 3, mousePct);
+            DrawBar(g, 19, padPct);
         }
         IntPtr h = bmp.GetHicon();
         tray.Icon = Icon.FromHandle(h);
@@ -98,16 +96,19 @@ class App : ApplicationContext
 
     static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
 
+    // 笔记本电池式长条：圆角描边 + 右侧正极凸头 + 按比例填充
     static void DrawBar(Graphics g, int y, int pct)
     {
         using (Pen pen = new Pen(Color.FromArgb(235, 255, 255, 255), 1))
-        using (GraphicsPath path = RoundRect(3, y, 25, 6, 3))
-            g.DrawPath(pen, path);
+        using (GraphicsPath outline = RoundRect(2, y, 55, 10, 4))
+            g.DrawPath(pen, outline);
+        using (SolidBrush nub = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
+            g.FillRectangle(nub, 58, y + 3, 3, 4);
         if (pct < 0) return;
-        int w = 1 + 23 * pct / 100;
-        using (GraphicsPath path = RoundRect(4, y + 1, w, 4, 2))
+        int w = 1 + 51 * pct / 100;
+        using (GraphicsPath fill = RoundRect(4, y + 2, w, 6, 3))
         using (SolidBrush br = new SolidBrush(BarColor(pct)))
-            g.FillPath(br, path);
+            g.FillPath(br, fill);
     }
 
     static GraphicsPath RoundRect(int x, int y, int w, int h, int r)
@@ -172,9 +173,9 @@ class App : ApplicationContext
     void ExitApp()
     {
         stop = true;
-        try { CancelSynchronousIo(mouseThreadHandle); } catch { }
         tray.Visible = false;
-        ExitThread();
+        Application.Exit();
+        Environment.Exit(0);
     }
 
     // ---------- 开机自启 ----------
@@ -295,7 +296,7 @@ class App : ApplicationContext
                         continue;
                     string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
                     if (path == null) continue;
-                    IntPtr h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                    IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
                     if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
                     HIDD_ATTRIBUTES attrs;
                     attrs.cbSize = Marshal.SizeOf(typeof(HIDD_ATTRIBUTES));
@@ -374,13 +375,12 @@ class App : ApplicationContext
     [DllImport("setupapi.dll", SetLastError = true)]
     static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
     [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern IntPtr CreateFile(string name, int access, int share, IntPtr sa, int disp, int flags, IntPtr template);
+    static extern IntPtr CreateFile(string name, uint access, int share, IntPtr sa, int disp, int flags, IntPtr template);
     [DllImport("kernel32", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32", SetLastError = true)]
     static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, IntPtr ov);
     [DllImport("kernel32", SetLastError = true)]
     static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, IntPtr ov);
-    [DllImport("kernel32", SetLastError = true)] static extern bool CancelSynchronousIo(IntPtr h);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
     [DllImport("xinput1_4.dll")]
     static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
