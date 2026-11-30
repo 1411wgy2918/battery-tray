@@ -867,21 +867,20 @@ class App : ApplicationContext
     {
         public ushort UsagePage;
         public ushort Usage;
-        public ushort ReportID;
-        public ushort Opaque;
-        public ushort IsAbsolute;
-        public ushort UsesNullState;
-        public ushort UsesBitmap;
-        public ushort UsesIndexed;
-        public ushort Reserved0;
-        public ushort NumberInputValueCaps;
-        public ushort NumberOutputValueCaps;
-        public ushort NumberFeatureValueCaps;
         public ushort InputReportByteLength;
         public ushort OutputReportByteLength;
         public ushort FeatureReportByteLength;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public ushort[] NumberReserved;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 2)] public ushort[] Reserved;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)] public ushort[] Reserved;
+        public ushort NumberLinkCollectionNodes;
+        public ushort NumberInputButtonCaps;
+        public ushort NumberInputValueCaps;
+        public ushort NumberInputDataIndices;
+        public ushort NumberOutputButtonCaps;
+        public ushort NumberOutputValueCaps;
+        public ushort NumberOutputDataIndices;
+        public ushort NumberFeatureButtonCaps;
+        public ushort NumberFeatureValueCaps;
+        public ushort NumberFeatureDataIndices;
     }
 
     [StructLayout(LayoutKind.Sequential)]
