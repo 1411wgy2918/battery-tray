@@ -110,13 +110,18 @@ class App : ApplicationContext
     {
         if (!force && mousePct == shownM && padPct == shownP) return;
         shownM = mousePct; shownP = padPct;
-        Bitmap bmp = new Bitmap(32, 32);
+        // 自动调节：1080p@100% 下长条 64px，随系统 DPI 等比缩放
+        float s;
+        using (Graphics m = Graphics.FromHwnd(IntPtr.Zero)) s = m.DpiX / 96f;
+        int pad = (int)(4 * s), len = (int)(64 * s), bh = (int)(10 * s), gap = (int)(6 * s);
+        int W = len + pad * 2, H = bh * 2 + gap + pad * 2;
+        Bitmap bmp = new Bitmap(W, H);
         using (Graphics g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            DrawBar(g, 5, mousePct);
-            DrawBar(g, 19, padPct);
+            DrawBar(g, pad, pad, len, bh, mousePct);
+            DrawBar(g, pad, pad + bh + gap, len, bh, padPct);
         }
         IntPtr h = bmp.GetHicon();
         tray.Icon = Icon.FromHandle(h);
@@ -153,16 +158,17 @@ class App : ApplicationContext
 
     static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
 
-    // 两条自然横条：半透明白底槽 + 按比例白色填充（原生托盘图标尺寸，无描边无凸头）
-    static void DrawBar(Graphics g, int y, int pct)
+    // 自然横条：半透明白底槽 + 按比例白色填充（无描边无凸头，尺寸由 DPI 换算）
+    static void DrawBar(Graphics g, int x, int y, int len, int h, int pct)
     {
-        using (GraphicsPath track = RoundRect(2, y, 28, 9, 4))
+        int r = h / 2;
+        using (GraphicsPath track = RoundRect(x, y, len, h, r))
         using (SolidBrush dim = new SolidBrush(Color.FromArgb(80, 255, 255, 255)))
             g.FillPath(dim, track);
         if (pct < 0) return;
-        int w = 28 * pct / 100;
-        if (w < 5) w = 5;
-        using (GraphicsPath fill = RoundRect(2, y, w, 9, 4))
+        int w = len * pct / 100;
+        if (w < r * 2) w = r * 2;
+        using (GraphicsPath fill = RoundRect(x, y, w, h, r))
         using (SolidBrush br = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
             g.FillPath(br, fill);
     }
