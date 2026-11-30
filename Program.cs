@@ -23,7 +23,22 @@ static class Program
     static void Main()
     {
         Application.EnableVisualStyles();
+        Application.ThreadException += delegate(object s, System.Threading.ThreadExceptionEventArgs e)
+        {
+            try { File.AppendAllText(CrashLog(), DateTime.Now + " UI异常: " + e.Exception + "\n"); } catch { }
+        };
+        AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+        {
+            try { File.AppendAllText(CrashLog(), DateTime.Now + " 未处理异常: " + e.ExceptionObject + "\n"); } catch { }
+        };
         Application.Run(new App());
+    }
+
+    static string CrashLog()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BatteryTray");
+        Directory.CreateDirectory(dir);
+        return Path.Combine(dir, "debug.log");
     }
 }
 
@@ -649,32 +664,56 @@ class App : ApplicationContext
 
     void InitXInputEx()
     {
-        IntPtr mod = LoadLibrary("xinput1_4.dll");
-        if (mod == IntPtr.Zero) mod = LoadLibrary("xinput1_3.dll");
-        if (mod == IntPtr.Zero) { Log("未找到 xinput dll，Xbox 键菜单不可用"); return; }
-        IntPtr p = GetProcAddress(mod, new IntPtr(100));
-        if (p == IntPtr.Zero) { Log("XInputGetStateEx(序数100) 不存在"); return; }
-        getStateEx = (XInputGetStateExD)Marshal.GetDelegateForFunctionPointer(p, typeof(XInputGetStateExD));
-        Log("Xbox 键菜单就绪");
+        try
+        {
+            IntPtr mod = LoadLibrary("xinput1_4.dll");
+            if (mod == IntPtr.Zero) mod = LoadLibrary("xinput1_3.dll");
+            if (mod == IntPtr.Zero) { Log("未找到 xinput dll，Xbox 键菜单不可用"); return; }
+            IntPtr p = GetProcAddress(mod, new IntPtr(100));
+            if (p == IntPtr.Zero) { Log("XInputGetStateEx(序数100) 不存在"); return; }
+            getStateEx = (XInputGetStateExD)Marshal.GetDelegateForFunctionPointer(p, typeof(XInputGetStateExD));
+            Log("Xbox 键菜单就绪");
+        }
+        catch (Exception ex) { Log("InitXInputEx 异常: " + ex.Message); }
+    }
+
+    // 先用公开安全的 XInputGetState 确认手柄在线，再调未公开的序数 100，降低风险面
+    bool PadConnected()
+    {
+        XINPUT_STATE st;
+        for (int s = 0; s < 4; s++)
+        {
+            try
+            {
+                if (XInputGetState(s, out st) == 0) { padSlot = s; return true; }
+            }
+            catch
+            {
+                try { if (XInputGetState13(s, out st) == 0) { padSlot = s; return true; } }
+                catch { return false; }
+            }
+        }
+        padSlot = -1;
+        return false;
     }
 
     void GuideTick()
     {
-        if (getStateEx == null) return;
-        XINPUT_STATE st = new XINPUT_STATE();
-        int r = -1;
-        if (padSlot >= 0) r = getStateEx(padSlot, 0x0401, out st);
-        if (r != 0)
+        try
         {
-            padSlot = -1;
-            for (int s = 0; s < 4; s++)
-                if (getStateEx(s, 0x0401, out st) == 0) { padSlot = s; break; }
-            if (padSlot < 0) { if (menuOpen) CloseMenu(); lastGuideDown = false; return; }
+            if (getStateEx == null) return;
+            if (!PadConnected()) { if (menuOpen) CloseMenu(); lastGuideDown = false; return; }
+            XINPUT_STATE st = new XINPUT_STATE();
+            int r;
+            try { r = getStateEx(padSlot, 0x0401, out st); }
+            catch (Exception ex) { Log("XInputGetStateEx 异常: " + ex.Message); getStateEx = null; return; }
+            if (r != 0) { if (menuOpen) CloseMenu(); lastGuideDown = false; return; }
+            bool guide = (st.Gamepad.wButtons & 0x0400) != 0;
+            if (menuOpen) HandleMenuInput(ref st, guide);
+            else if (guide && !lastGuideDown) OpenMenu();
+            lastGuideDown = guide;
         }
-        bool guide = (st.Gamepad.wButtons & 0x0400) != 0;
-        if (menuOpen) HandleMenuInput(ref st, guide);
-        else if (guide && !lastGuideDown) OpenMenu();
-        lastGuideDown = guide;
+        catch (Exception ex) { Log("GuideTick 异常: " + ex); }
     }
 
     void HandleMenuInput(ref XINPUT_STATE st, bool guide)
@@ -917,6 +956,10 @@ class App : ApplicationContext
     static extern IntPtr LoadLibrary(string name);
     [DllImport("kernel32")]
     static extern IntPtr GetProcAddress(IntPtr hModule, IntPtr procName);
+    [DllImport("xinput1_4.dll")]
+    static extern int XInputGetState(int slot, out XINPUT_STATE state);
+    [DllImport("xinput1_3.dll", EntryPoint = "XInputGetState")]
+    static extern int XInputGetState13(int slot, out XINPUT_STATE state);
     [DllImport("xinput1_4.dll")]
     static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
     [DllImport("xinput1_3.dll", EntryPoint = "XInputGetBatteryInformation")]
