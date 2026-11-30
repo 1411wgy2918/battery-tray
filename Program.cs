@@ -565,7 +565,14 @@ class App : ApplicationContext
                 int err = Marshal.GetLastWin32Error();
                 if (err != 997) { Log("WriteFile err=" + err); return false; }
                 uint r = WaitForSingleObject(ov2.hEvent, (uint)ms);
-                if (r == 258) { CancelIoEx(h, IntPtr.Zero); Log("WriteFile 超时（鼠标可能休眠）"); return false; }
+                if (r == 258)
+                {
+                    CancelIoEx(h, IntPtr.Zero);
+                    int ignore;
+                    GetOverlappedResult(h, ref ov2, out ignore, true);
+                    Log("WriteFile 超时（鼠标可能休眠）");
+                    return false;
+                }
                 if (r != 0) return false;
             }
             if (!GetOverlappedResult(h, ref ov2, out w, false)) return false;
@@ -645,7 +652,13 @@ class App : ApplicationContext
                 int err = Marshal.GetLastWin32Error();
                 if (err != 997) { Log("ReadFile err=" + err); return -1; }
                 uint r = WaitForSingleObject(ov2.hEvent, (uint)ms);
-                if (r == 258) { CancelIoEx(h, IntPtr.Zero); return 0; }
+                if (r == 258)
+                {
+                    CancelIoEx(h, IntPtr.Zero);
+                    int ignore;
+                    GetOverlappedResult(h, ref ov2, out ignore, true);   // 等待取消完成，避免状态残留
+                    return 0;
+                }
                 if (r != 0) return -1;
             }
             if (!GetOverlappedResult(h, ref ov2, out n, false)) return -1;
@@ -666,16 +679,39 @@ class App : ApplicationContext
             catch
             {
                 try { r = XInputGetBatteryInformation13(slot, 0, out info); }
-                catch { if (!xinputLogged) { xinputLogged = true; Log("XInput 1_4/1_3 均不可用"); } return; }
+                catch
+                {
+                    if (!xinputLogged) { xinputLogged = true; Log("XInput 1_4/1_3 均不可用"); }
+                    padPct = -1;
+                    return;
+                }
             }
-            if (r == 0 && info.BatteryType >= 3 && info.BatteryType <= 6 && info.BatteryLevel <= 4)
+            if (r == 0 && (info.BatteryType == 2 || info.BatteryType == 3))
             {
-                padPct = info.BatteryLevel * 25;
-                if (!xinputLogged) { xinputLogged = true; Log("手柄电量 slot=" + slot + " type=" + info.BatteryType + " level=" + info.BatteryLevel); }
+                padPct = LevelToPct(info.BatteryLevel);
+                Log("手柄电量 slot=" + slot + " type=" + info.BatteryType + " level=" + info.BatteryLevel + " -> " + padPct + "%");
                 return;
+            }
+            // 记录一次诊断：某槽位返回了但 type/level 不匹配
+            if (!xinputLogged)
+            {
+                xinputLogged = true;
+                Log("手柄槽位" + slot + " 返回 r=" + r + " type=" + info.BatteryType + " level=" + info.BatteryLevel + "（未匹配）");
             }
         }
         padPct = -1;
+    }
+
+    // XInput 电池档位仅 0~3：空/低/中/满
+    static int LevelToPct(byte level)
+    {
+        switch (level)
+        {
+            case 0: return 5;    // EMPTY
+            case 1: return 25;   // LOW
+            case 2: return 50;   // MEDIUM
+            default: return 100; // FULL
+        }
     }
 
     // ---------- Xbox 键启动菜单 ----------
