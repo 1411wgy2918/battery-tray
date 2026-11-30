@@ -485,12 +485,7 @@ class App : ApplicationContext
                 for (int d = 0; d < 8; d++) if (ReadTimeout(h, buf, 0) <= 0) break;   // 排空积压
                 byte[] q = new byte[33];
                 q[0] = 0x00; q[1] = 0x10;
-                int w;
-                if (!WriteFile(h, q, 33, out w, IntPtr.Zero))
-                {
-                    Log("WriteFile 失败 err=" + Marshal.GetLastWin32Error());
-                    continue;
-                }
+                if (!WriteTimeout(h, q, 650)) continue;
                 for (int attempt = 0; attempt < 4 && !stop; attempt++)
                 {
                     int n = ReadTimeout(h, buf, 320);
@@ -541,17 +536,41 @@ class App : ApplicationContext
         catch { }
     }
 
-    // 输出报告需要写权限：优先 GENERIC_READ|GENERIC_WRITE；被独占锁拒绝时退 0 权限
+    // 输出报告需要写权限：优先 GENERIC_READ|GENERIC_WRITE；被独占锁拒绝时退 0 权限。
+    // 必须 FILE_FLAG_OVERLAPPED：同步句柄上 WriteFile 遇鼠标休眠会永久阻塞
     static IntPtr OpenQuiet(string path)
     {
-        IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
         if (h == IntPtr.Zero || h == new IntPtr(-1))
         {
             int err = Marshal.GetLastWin32Error();
             Log("OpenQuiet RW 失败 err=" + err + " path=" + path);
-            h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            h = CreateFile(path, 0, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero);
         }
         return h;
+    }
+
+    bool WriteTimeout(IntPtr h, byte[] buf, int ms)
+    {
+        OVERLAPPED ov2 = new OVERLAPPED();
+        ov2.hEvent = CreateEvent(IntPtr.Zero, true, false, null);
+        if (ov2.hEvent == IntPtr.Zero) return false;
+        try
+        {
+            int w;
+            bool ok = WriteFile(h, buf, buf.Length, out w, ref ov2);
+            if (!ok)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 997) { Log("WriteFile err=" + err); return false; }
+                uint r = WaitForSingleObject(ov2.hEvent, (uint)ms);
+                if (r == 258) { CancelIoEx(h, IntPtr.Zero); Log("WriteFile 超时（鼠标可能休眠）"); return false; }
+                if (r != 0) return false;
+            }
+            if (!GetOverlappedResult(h, ref ov2, out w, false)) return false;
+            return true;
+        }
+        finally { CloseHandle(ov2.hEvent); }
     }
 
     static bool GetCaps(IntPtr h, out HIDP_CAPS caps)
@@ -943,6 +962,8 @@ class App : ApplicationContext
     static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, ref OVERLAPPED ov);
     [DllImport("kernel32", SetLastError = true)]
     static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, IntPtr ov);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, ref OVERLAPPED ov);
     [DllImport("kernel32", SetLastError = true)]
     static extern bool GetOverlappedResult(IntPtr h, ref OVERLAPPED ov, out int n, bool wait);
     [DllImport("kernel32", SetLastError = true)]
