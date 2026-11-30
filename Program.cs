@@ -1,0 +1,387 @@
+// BatteryTray — Windows 托盘电量：上=鼠标(VK M3 HID 0xC2)，下=手柄(XInput)。
+// 右键菜单仅：设置 / 重启软件 / 退出 / 开机自启动。
+// 编译（Windows 自带 .NET Framework 4.8 的 csc，零依赖）：
+//   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:winexe /optimize+
+//     /out:BatteryTray.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll Program.cs
+// C# 5 语法（兼容旧 csc）。
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        Application.EnableVisualStyles();
+        Application.Run(new App());
+    }
+}
+
+class App : ApplicationContext
+{
+    const int MOUSE_VID_USB = 0x248A;
+    const int MOUSE_VID_24G = 0x249A;
+    const string APP = "BatteryTray";
+
+    NotifyIcon tray;
+    ContextMenuStrip menu;
+    Thread mouseThread;
+    IntPtr mouseThreadHandle;
+    volatile bool stop;
+    int mousePct = -1;   // -1 = 未知
+    int padPct = -1;
+    int interval = 60;   // 秒
+    System.Windows.Forms.Timer uiTimer;
+    System.Windows.Forms.Timer padTimer;
+    IntPtr lastIcon = IntPtr.Zero;
+
+    public App()
+    {
+        LoadCfg();
+        tray = new NotifyIcon();
+        tray.Visible = true;
+        BuildMenu();
+        RefreshIcon(true);
+
+        uiTimer = new System.Windows.Forms.Timer();
+        uiTimer.Interval = 1000;
+        uiTimer.Tick += delegate { RefreshIcon(false); };
+        uiTimer.Start();
+
+        padTimer = new System.Windows.Forms.Timer();
+        padTimer.Interval = 10000;
+        padTimer.Tick += delegate { PollPad(); };
+        padTimer.Start();
+        PollPad();
+
+        mouseThread = new Thread(MouseLoop);
+        mouseThread.IsBackground = true;
+        mouseThread.Start();
+        mouseThreadHandle = mouseThread.Handle;
+    }
+
+    // ---------- 托盘图标：两条电量 ----------
+    static Color BarColor(int pct)
+    {
+        if (pct > 75) return Color.FromArgb(22, 163, 74);
+        if (pct > 50) return Color.FromArgb(234, 179, 8);
+        if (pct > 25) return Color.FromArgb(245, 158, 11);
+        return Color.FromArgb(220, 38, 38);
+    }
+
+    void RefreshIcon(bool force)
+    {
+        if (!force && mousePct == shownM && padPct == shownP) return;
+        shownM = mousePct; shownP = padPct;
+        Bitmap bmp = new Bitmap(32, 32);
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            DrawBar(g, 8, mousePct);
+            DrawBar(g, 20, padPct);
+        }
+        IntPtr h = bmp.GetHicon();
+        tray.Icon = Icon.FromHandle(h);
+        if (lastIcon != IntPtr.Zero) DestroyIcon(lastIcon);
+        lastIcon = h;
+        tray.Text = "鼠标 " + Fmt(mousePct) + " · 手柄 " + Fmt(padPct);
+    }
+    int shownM = -2, shownP = -2;
+
+    static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
+
+    static void DrawBar(Graphics g, int y, int pct)
+    {
+        using (Pen pen = new Pen(Color.FromArgb(235, 255, 255, 255), 1))
+        using (GraphicsPath path = RoundRect(3, y, 25, 6, 3))
+            g.DrawPath(pen, path);
+        if (pct < 0) return;
+        int w = 1 + 23 * pct / 100;
+        using (GraphicsPath path = RoundRect(4, y + 1, w, 4, 2))
+        using (SolidBrush br = new SolidBrush(BarColor(pct)))
+            g.FillPath(br, path);
+    }
+
+    static GraphicsPath RoundRect(int x, int y, int w, int h, int r)
+    {
+        GraphicsPath p = new GraphicsPath();
+        p.AddArc(x, y, r * 2, r * 2, 180, 90);
+        p.AddArc(x + w - r * 2, y, r * 2, r * 2, 270, 90);
+        p.AddArc(x + w - r * 2, y + h - r * 2, r * 2, r * 2, 0, 90);
+        p.AddArc(x, y + h - r * 2, r * 2, r * 2, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    // ---------- 菜单 ----------
+    void BuildMenu()
+    {
+        menu = new ContextMenuStrip();
+        menu.Items.Add("设置", null, delegate { ShowSettings(); });
+        menu.Items.Add("重启软件", null, delegate { Restart(); });
+        menu.Items.Add("退出", null, delegate { ExitApp(); });
+        ToolStripMenuItem auto = new ToolStripMenuItem("开机自启动");
+        auto.CheckOnClick = true;
+        auto.Checked = GetAuto();
+        auto.CheckedChanged += delegate { SetAuto(auto.Checked); };
+        menu.Items.Add(auto);
+        tray.ContextMenuStrip = menu;
+        tray.DoubleClick += delegate { ShowSettings(); };
+    }
+
+    void ShowSettings()
+    {
+        Form f = new Form();
+        f.Text = "设置";
+        f.FormBorderStyle = FormBorderStyle.FixedDialog;
+        f.MaximizeBox = false; f.MinimizeBox = false;
+        f.StartPosition = FormStartPosition.CenterScreen;
+        f.ClientSize = new Size(280, 104);
+        Label lbl = new Label();
+        lbl.Text = "电量刷新间隔（秒）";
+        lbl.Location = new Point(14, 20);
+        lbl.AutoSize = true;
+        NumericUpDown num = new NumericUpDown();
+        num.Location = new Point(190, 18);
+        num.Width = 72;
+        num.Minimum = 10; num.Maximum = 3600;
+        num.Value = Math.Max(10, Math.Min(3600, interval));
+        Button ok = new Button();
+        ok.Text = "保存";
+        ok.Location = new Point(90, 58);
+        ok.Width = 100;
+        ok.Click += delegate { interval = (int)num.Value; SaveCfg(); f.Close(); };
+        f.Controls.Add(lbl); f.Controls.Add(num); f.Controls.Add(ok);
+        f.ShowDialog();
+    }
+
+    void Restart()
+    {
+        try { Process.Start(Application.ExecutablePath); } catch { }
+        ExitApp();
+    }
+
+    void ExitApp()
+    {
+        stop = true;
+        try { CancelSynchronousIo(mouseThreadHandle); } catch { }
+        tray.Visible = false;
+        ExitThread();
+    }
+
+    // ---------- 开机自启 ----------
+    static bool GetAuto()
+    {
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Run", false))
+                return k != null && k.GetValue(APP) != null;
+        }
+        catch { return false; }
+    }
+
+    static void SetAuto(bool on)
+    {
+        try
+        {
+            using (RegistryKey k = Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Run", true))
+            {
+                if (k == null) return;
+                if (on) k.SetValue(APP, "\"" + Application.ExecutablePath + "\"");
+                else { try { k.DeleteValue(APP, false); } catch { } }
+            }
+        }
+        catch { }
+    }
+
+    // ---------- 配置 ----------
+    string CfgPath()
+    {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), APP);
+        Directory.CreateDirectory(dir);
+        return Path.Combine(dir, "config.txt");
+    }
+
+    void LoadCfg()
+    {
+        try
+        {
+            string[] lines = File.ReadAllLines(CfgPath());
+            foreach (string line in lines)
+            {
+                int eq = line.IndexOf('=');
+                if (eq > 0 && line.Substring(0, eq).Trim() == "interval")
+                    int.TryParse(line.Substring(eq + 1).Trim(), out interval);
+            }
+        }
+        catch { }
+    }
+
+    void SaveCfg()
+    {
+        try { File.WriteAllText(CfgPath(), "interval=" + interval); } catch { }
+    }
+
+    // ---------- 鼠标电量（HID 0xC2） ----------
+    void MouseLoop()
+    {
+        while (!stop)
+        {
+            IntPtr h = OpenMouse();
+            if (h == IntPtr.Zero) { Thread.Sleep(5000); continue; }
+            try
+            {
+                byte[] q = new byte[33];
+                q[1] = 0x10;
+                int sum = 0;
+                for (int i = 5; i <= 31; i++) sum += q[i];
+                q[32] = (byte)(sum & 0xFF);
+                int w;
+                WriteFile(h, q, 33, out w, IntPtr.Zero);
+                byte[] buf = new byte[64];
+                while (!stop)
+                {
+                    int n;
+                    if (!ReadFile(h, buf, buf.Length, out n, IntPtr.Zero) || n <= 0) break;
+                    int off = -1;
+                    if (n >= 4 && buf[0] == 0x00 && buf[1] == 0xC2) off = 1;
+                    else if (n >= 3 && buf[0] == 0xC2) off = 0;
+                    if (off >= 0)
+                    {
+                        int pct = buf[off + 2];
+                        if (pct > 0 && pct <= 100) mousePct = pct;
+                    }
+                }
+            }
+            catch { }
+            CloseHandle(h);
+            int wait = interval * 1000;
+            Thread.Sleep(wait > 5000 ? wait : 5000);
+        }
+    }
+
+    static IntPtr OpenMouse()
+    {
+        Guid hidGuid;
+        HidD_GetHidGuid(out hidGuid);
+        IntPtr set = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, 0x12);
+        if (set == IntPtr.Zero) return IntPtr.Zero;
+        IntPtr result = IntPtr.Zero;
+        try
+        {
+            SP_DEVICE_INTERFACE_DATA ifd = new SP_DEVICE_INTERFACE_DATA();
+            ifd.cbSize = Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
+            for (int i = 0; i < 64; i++)
+            {
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref hidGuid, i, ref ifd)) break;
+                int req = 0;
+                SetupDiGetDeviceInterfaceDetail(set, ref ifd, IntPtr.Zero, 0, ref req, IntPtr.Zero);
+                if (req <= 0) continue;
+                IntPtr detail = Marshal.AllocHGlobal(req);
+                try
+                {
+                    Marshal.WriteInt32(detail, IntPtr.Size == 8 ? 8 : 4);
+                    if (!SetupDiGetDeviceInterfaceDetail(set, ref ifd, detail, req, ref req, IntPtr.Zero))
+                        continue;
+                    string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
+                    if (path == null) continue;
+                    IntPtr h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                    if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
+                    HIDD_ATTRIBUTES attrs;
+                    attrs.cbSize = Marshal.SizeOf(typeof(HIDD_ATTRIBUTES));
+                    if (!HidD_GetAttributes(h, out attrs)) { CloseHandle(h); continue; }
+                    if (attrs.VendorID == MOUSE_VID_USB || attrs.VendorID == MOUSE_VID_24G)
+                    {
+                        bool prefer = path.IndexOf("mi_02", StringComparison.OrdinalIgnoreCase) >= 0
+                                   || path.IndexOf("col02", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (prefer) { if (result != IntPtr.Zero) CloseHandle(result); result = h; continue; }
+                        if (result == IntPtr.Zero) result = h; else CloseHandle(h);
+                    }
+                    else CloseHandle(h);
+                }
+                finally { Marshal.FreeHGlobal(detail); }
+            }
+        }
+        catch { }
+        SetupDiDestroyDeviceInfoList(set);
+        return result;
+    }
+
+    // ---------- 手柄电量（XInput） ----------
+    void PollPad()
+    {
+        XINPUT_BATTERY_INFORMATION info;
+        for (int slot = 0; slot < 4; slot++)
+        {
+            if (XInputGetBatteryInformation(slot, 0, out info) == 0)
+            {
+                if (info.BatteryType >= 3 && info.BatteryType <= 6 && info.BatteryLevel <= 4)
+                {
+                    padPct = info.BatteryLevel * 25;
+                    return;
+                }
+            }
+        }
+        padPct = -1;
+    }
+
+    // ---------- P/Invoke ----------
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVICE_INTERFACE_DATA
+    {
+        public int cbSize;
+        public Guid InterfaceClassGuid;
+        public int Flags;
+        public IntPtr DeviceInterfaceDetailData;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct HIDD_ATTRIBUTES
+    {
+        public int cbSize;
+        public ushort VendorID;
+        public ushort ProductID;
+        public ushort VersionNumber;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct XINPUT_BATTERY_INFORMATION
+    {
+        public byte BatteryType;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 3)] public byte[] r1;
+        public byte BatteryLevel;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 3)] public byte[] r2;
+    }
+
+    [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid guid);
+    [DllImport("hid.dll")] static extern bool HidD_GetAttributes(IntPtr h, out HIDD_ATTRIBUTES attrs);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr w, int f);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr dev, ref Guid g, int idx, ref SP_DEVICE_INTERFACE_DATA ifd);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA ifd, IntPtr detail, int size, ref int req, IntPtr dev);
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFile(string name, int access, int share, IntPtr sa, int disp, int flags, IntPtr template);
+    [DllImport("kernel32", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, IntPtr ov);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, IntPtr ov);
+    [DllImport("kernel32", SetLastError = true)] static extern bool CancelSynchronousIo(IntPtr h);
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+    [DllImport("xinput1_4.dll")]
+    static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
+}
