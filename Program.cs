@@ -486,9 +486,10 @@ class App : ApplicationContext
                 byte[] q = new byte[33];
                 q[0] = 0x00; q[1] = 0x10;
                 if (!WriteTimeout(h, q, 650)) continue;
-                for (int attempt = 0; attempt < 4 && !stop; attempt++)
+                Log("写入成功，等待应答");
+                for (int attempt = 0; attempt < 6 && !stop; attempt++)
                 {
-                    int n = ReadTimeout(h, buf, 320);
+                    int n = ReadTimeout(h, buf, 500);
                     if (n <= 0) { Log("读超时/错误 attempt=" + attempt + " ret=" + n); continue; }
                     Log("RX[" + n + "]: " + Hex(buf, n));
                     int ci = -1;
@@ -638,11 +639,11 @@ class App : ApplicationContext
         try
         {
             int n;
-            bool ok = ReadFile(h, buf, buf.Length, out n, IntPtr.Zero);
+            bool ok = ReadFile(h, buf, buf.Length, out n, ref ov2);
             if (!ok)
             {
                 int err = Marshal.GetLastWin32Error();
-                if (err != 997) return -1;
+                if (err != 997) { Log("ReadFile err=" + err); return -1; }
                 uint r = WaitForSingleObject(ov2.hEvent, (uint)ms);
                 if (r == 258) { CancelIoEx(h, IntPtr.Zero); return 0; }
                 if (r != 0) return -1;
