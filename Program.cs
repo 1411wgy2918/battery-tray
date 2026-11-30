@@ -651,9 +651,13 @@ class App : ApplicationContext
 
     // ---------- 手柄电量（XInput，1_4 优先、1_3 兜底） ----------
     bool xinputLogged = false;
+    DateTime lastPadLog = DateTime.MinValue;
     void PollPad()
     {
         XINPUT_BATTERY_INFORMATION info;
+        System.Text.StringBuilder diag = new System.Text.StringBuilder();
+        bool found = false;
+        bool xinputOk = true;
         for (int slot = 0; slot < 4; slot++)
         {
             int r = -1;
@@ -661,27 +665,29 @@ class App : ApplicationContext
             catch
             {
                 try { r = XInputGetBatteryInformation13(slot, 0, out info); }
-                catch
+                catch { xinputOk = false; break; }
+            }
+            if (r == 0)
+            {
+                // type: 0断开 1有线 2碱性 3镍氢 0xFF未知
+                diag.Append("槽").Append(slot).Append("[type=").Append(info.BatteryType)
+                    .Append(",level=").Append(info.BatteryLevel).Append("] ");
+                if (!found && (info.BatteryType == 2 || info.BatteryType == 3))
                 {
-                    if (!xinputLogged) { xinputLogged = true; Log("XInput 1_4/1_3 均不可用"); }
-                    padPct = -1;
-                    return;
+                    padPct = LevelToPct(info.BatteryLevel);
+                    found = true;
                 }
             }
-            if (r == 0 && (info.BatteryType == 2 || info.BatteryType == 3))
-            {
-                padPct = LevelToPct(info.BatteryLevel);
-                Log("手柄电量 slot=" + slot + " type=" + info.BatteryType + " level=" + info.BatteryLevel + " -> " + padPct + "%");
-                return;
-            }
-            // 记录一次诊断：某槽位返回了但 type/level 不匹配
-            if (!xinputLogged)
-            {
-                xinputLogged = true;
-                Log("手柄槽位" + slot + " 返回 r=" + r + " type=" + info.BatteryType + " level=" + info.BatteryLevel + "（未匹配）");
-            }
         }
-        padPct = -1;
+        if (!found) padPct = -1;
+        bool due = (DateTime.Now - lastPadLog).TotalSeconds > 60;
+        if (!xinputOk) { if (due) { lastPadLog = DateTime.Now; Log("手柄诊断: XInput 1_4/1_3 均不可用"); } }
+        else if (due || (found && !xinputLogged))
+        {
+            lastPadLog = DateTime.Now;
+            xinputLogged = true;
+            Log("手柄诊断: " + (diag.Length == 0 ? "四个槽位均未连接（手柄需处于 X-input 模式：长按 BACK+START 3 秒切白灯）" : diag.ToString()));
+        }
     }
 
     // XInput 电池档位仅 0~3：空/低/中/满
