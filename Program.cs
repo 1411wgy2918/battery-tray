@@ -184,8 +184,9 @@ class App : ApplicationContext
         {
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            // 背景完全透明；alpha=1 仅为让面板可点选拖动（0 会点击穿透）
             using (GraphicsPath bg = RoundRect(0, 0, W - 1, H - 1, (int)(6 * s)))
-            using (SolidBrush bb = new SolidBrush(Color.FromArgb(165, 14, 16, 20)))
+            using (SolidBrush bb = new SolidBrush(Color.FromArgb(1, 0, 0, 0)))
                 g.FillPath(bb, bg);
             DrawBar(g, pad, pad, len, bh, mousePct);
             DrawBar(g, pad + len + gap, pad, len, bh, padPct);
