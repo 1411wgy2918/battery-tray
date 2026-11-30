@@ -52,7 +52,7 @@ class App : ApplicationContext
 
         uiTimer = new System.Windows.Forms.Timer();
         uiTimer.Interval = 1000;
-        uiTimer.Tick += delegate { RefreshIcon(false); };
+        uiTimer.Tick += delegate { RefreshIcon(false); PromoteTray(); };
         uiTimer.Start();
 
         padTimer = new System.Windows.Forms.Timer();
@@ -64,6 +64,38 @@ class App : ApplicationContext
         mouseThread = new Thread(MouseLoop);
         mouseThread.IsBackground = true;
         mouseThread.Start();
+    }
+
+    // 常驻显示：Win11 把第三方托盘图标收进溢出区，需在 NotifyIconSettings 中
+    // 将本程序图标设为 IsPromoted=1（等同设置里的“其他系统托盘图标→始终显示”）。
+    DateTime lastPromote = DateTime.MinValue;
+    void PromoteTray()
+    {
+        if ((DateTime.Now - lastPromote).TotalSeconds < 60) return;
+        lastPromote = DateTime.Now;
+        try
+        {
+            using (RegistryKey root = Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings", true))
+            {
+                if (root == null) return;
+                string self = Application.ExecutablePath;
+                foreach (string name in root.GetSubKeyNames())
+                {
+                    try
+                    {
+                        using (RegistryKey k = root.OpenSubKey(name, true))
+                        {
+                            if (k == null) continue;
+                            string ep = k.GetValue("ExecutablePath") as string;
+                            if (ep != null && string.Equals(ep.Trim('"'), self, StringComparison.OrdinalIgnoreCase))
+                                k.SetValue("IsPromoted", 1, RegistryValueKind.DWord);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+        catch { }
     }
 
     // ---------- 托盘图标：两条电量 ----------
