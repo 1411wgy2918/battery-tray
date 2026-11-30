@@ -124,6 +124,31 @@ class App : ApplicationContext
         if (lastIcon != IntPtr.Zero) DestroyIcon(lastIcon);
         lastIcon = h;
         tray.Text = "鼠标 " + Fmt(mousePct) + " · 手柄 " + Fmt(padPct);
+        CheckWarn();
+    }
+
+    // 低电量通知：≤25% 弹一次系统通知，充回 25% 以上后重新武装
+    bool mouseWarned = false, padWarned = false;
+    void CheckWarn()
+    {
+        if (mousePct >= 0 && mousePct <= 25)
+        {
+            if (!mouseWarned)
+            {
+                mouseWarned = true;
+                try { tray.ShowBalloonTip(6000, "鼠标电量低", "VK M3 电量剩余 " + mousePct + "%，请及时充电", ToolTipIcon.Warning); } catch { }
+            }
+        }
+        else if (mousePct > 25) mouseWarned = false;
+        if (padPct >= 0 && padPct <= 25)
+        {
+            if (!padWarned)
+            {
+                padWarned = true;
+                try { tray.ShowBalloonTip(6000, "手柄电量低", "手柄电量剩余 " + padPct + "%，请及时充电", ToolTipIcon.Warning); } catch { }
+            }
+        }
+        else if (padPct > 25) padWarned = false;
     }
     int shownM = -2, shownP = -2;
 
