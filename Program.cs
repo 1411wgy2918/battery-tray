@@ -156,18 +156,8 @@ class App : ApplicationContext
     System.Windows.Forms.Timer uiTimer;
     System.Windows.Forms.Timer padTimer;
     int shownM = -2, shownP = -2;
-
-    // Xbox 键启动菜单
-    System.Windows.Forms.Timer guideTimer;
-    XInputGetStateExD getStateEx;
-    Overlay launcherWin;
-    List<string> launcherNames = new List<string>();
-    List<string> launcherPaths = new List<string>();
-    bool menuOpen;
-    int selIdx;
-    bool lastGuideDown;
-    int padSlot = -1;
-    DateTime lastNavTime = DateTime.MinValue;
+    int xboxMenu = 1;   // 1=启用 Xbox 键菜单，0=禁用（闪退时可关）
+    DateTime lastGuideLog = DateTime.MinValue;
 
     public App()
     {
@@ -195,13 +185,6 @@ class App : ApplicationContext
         mouseThread = new Thread(MouseLoop);
         mouseThread.IsBackground = true;
         mouseThread.Start();
-
-        LoadLauncher();
-        InitXInputEx();
-        guideTimer = new System.Windows.Forms.Timer();
-        guideTimer.Interval = 100;
-        guideTimer.Tick += delegate { GuideTick(); };
-        guideTimer.Start();
     }
 
     // ---------- 绘制：深色半透明圆角底 + 左右两条横条（英伟达 overlay 风格） ----------
@@ -309,7 +292,6 @@ class App : ApplicationContext
     {
         menu = new ContextMenuStrip();
         menu.Items.Add("设置", null, delegate { ShowSettings(); });
-        menu.Items.Add("编辑启动列表", null, delegate { EditLauncher(); });
         menu.Items.Add("重启软件", null, delegate { Restart(); });
         menu.Items.Add("退出", null, delegate { ExitApp(); });
         ToolStripMenuItem auto = new ToolStripMenuItem("开机自启动");
@@ -714,200 +696,6 @@ class App : ApplicationContext
         }
     }
 
-    // ---------- Xbox 键启动菜单 ----------
-    // XInputGetStateEx 为未公开导出（序数 100），flag=0x0401 时 wButtons 含 0x0400=Guide/Xbox 键
-    delegate int XInputGetStateExD(int slot, uint flag, out XINPUT_STATE state);
-
-    void InitXInputEx()
-    {
-        try
-        {
-            IntPtr mod = LoadLibrary("xinput1_4.dll");
-            if (mod == IntPtr.Zero) mod = LoadLibrary("xinput1_3.dll");
-            if (mod == IntPtr.Zero) { Log("未找到 xinput dll，Xbox 键菜单不可用"); return; }
-            IntPtr p = GetProcAddress(mod, new IntPtr(100));
-            if (p == IntPtr.Zero) { Log("XInputGetStateEx(序数100) 不存在"); return; }
-            getStateEx = (XInputGetStateExD)Marshal.GetDelegateForFunctionPointer(p, typeof(XInputGetStateExD));
-            Log("Xbox 键菜单就绪");
-        }
-        catch (Exception ex) { Log("InitXInputEx 异常: " + ex.Message); }
-    }
-
-    // 先用公开安全的 XInputGetState 确认手柄在线，再调未公开的序数 100，降低风险面
-    bool PadConnected()
-    {
-        XINPUT_STATE st;
-        for (int s = 0; s < 4; s++)
-        {
-            try
-            {
-                if (XInputGetState(s, out st) == 0) { padSlot = s; return true; }
-            }
-            catch
-            {
-                try { if (XInputGetState13(s, out st) == 0) { padSlot = s; return true; } }
-                catch { return false; }
-            }
-        }
-        padSlot = -1;
-        return false;
-    }
-
-    void GuideTick()
-    {
-        try
-        {
-            if (getStateEx == null) return;
-            if (!PadConnected()) { if (menuOpen) CloseMenu(); lastGuideDown = false; return; }
-            XINPUT_STATE st = new XINPUT_STATE();
-            int r;
-            try { r = getStateEx(padSlot, 0x0401, out st); }
-            catch (Exception ex) { Log("XInputGetStateEx 异常: " + ex.Message); getStateEx = null; return; }
-            if (r != 0) { if (menuOpen) CloseMenu(); lastGuideDown = false; return; }
-            bool guide = (st.Gamepad.wButtons & 0x0400) != 0;
-            if (menuOpen) HandleMenuInput(ref st, guide);
-            else if (guide && !lastGuideDown) OpenMenu();
-            lastGuideDown = guide;
-        }
-        catch (Exception ex) { Log("GuideTick 异常: " + ex); }
-    }
-
-    void HandleMenuInput(ref XINPUT_STATE st, bool guide)
-    {
-        ushort b = st.Gamepad.wButtons;
-        if (guide && !lastGuideDown) { CloseMenu(); return; }
-        if ((b & 0x2000) != 0) { CloseMenu(); return; }          // B 取消
-        if ((b & 0x1000) != 0) { Launch(selIdx); CloseMenu(); return; } // A 确认
-        int dir = 0;
-        if ((b & 0x0001) != 0) dir = -1;                          // 十字上
-        else if ((b & 0x0002) != 0) dir = 1;                      // 十字下
-        else if (st.Gamepad.sThumbLY > 20000) dir = -1;           // 左摇杆上
-        else if (st.Gamepad.sThumbLY < -20000) dir = 1;           // 左摇杆下
-        if (dir != 0 && launcherNames.Count > 0)
-        {
-            DateTime now = DateTime.Now;
-            if ((now - lastNavTime).TotalMilliseconds > 180)
-            {
-                lastNavTime = now;
-                selIdx = (selIdx + dir + launcherNames.Count) % launcherNames.Count;
-                DrawMenu();
-            }
-        }
-    }
-
-    void OpenMenu()
-    {
-        LoadLauncher();
-        if (launcherNames.Count == 0) return;
-        selIdx = 0;
-        menuOpen = true;
-        if (launcherWin == null) launcherWin = new Overlay();
-        launcherWin.Show();
-        DrawMenu();
-    }
-
-    void CloseMenu()
-    {
-        menuOpen = false;
-        if (launcherWin != null) launcherWin.Hide();
-    }
-
-    void Launch(int i)
-    {
-        if (i < 0 || i >= launcherPaths.Count) return;
-        try { Process.Start(launcherPaths[i]); Log("启动: " + launcherNames[i]); }
-        catch (Exception ex) { Log("启动失败 " + launcherPaths[i] + ": " + ex.Message); }
-    }
-
-    void DrawMenu()
-    {
-        if (launcherWin == null || launcherNames.Count == 0) return;
-        float s;
-        using (Graphics m = Graphics.FromHwnd(IntPtr.Zero)) s = m.DpiX / 96f;
-        int w = (int)(320 * s), ih = (int)(36 * s), pad = (int)(14 * s), th = (int)(34 * s);
-        int h = th + ih * launcherNames.Count + pad;
-        Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-        using (Graphics g = Graphics.FromImage(bmp))
-        {
-            g.Clear(Color.Transparent);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (GraphicsPath bg = RoundRect(0, 0, w - 1, h - 1, (int)(12 * s)))
-            using (SolidBrush bb = new SolidBrush(Color.FromArgb(228, 18, 20, 26)))
-                g.FillPath(bb, bg);
-            using (Font tf = new Font("Microsoft YaHei UI", 10 * s))
-            using (SolidBrush tb = new SolidBrush(Color.FromArgb(150, 255, 255, 255)))
-                g.DrawString("按 A 打开 · 按 B 关闭 · 摇杆/十字键选择", tf, tb, pad, pad / 2);
-            using (Font f = new Font("Microsoft YaHei UI", 12 * s))
-            {
-                for (int i = 0; i < launcherNames.Count; i++)
-                {
-                    int y = th + i * ih;
-                    bool on = i == selIdx;
-                    if (on)
-                    {
-                        using (GraphicsPath hr = RoundRect(pad - 6, y, w - 2 * pad + 12, ih - 8, (int)(8 * s)))
-                        using (SolidBrush hb = new SolidBrush(Color.White))
-                            g.FillPath(hb, hr);
-                    }
-                    using (SolidBrush fb = new SolidBrush(on ? Color.FromArgb(18, 20, 24) : Color.FromArgb(235, 255, 255, 255)))
-                        g.DrawString(launcherNames[i], f, fb, pad + 2, y + (ih - 8) / 2f - f.Height / 2f);
-                }
-            }
-        }
-        Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-        launcherWin.SetBitmap(bmp, wa.Left + (wa.Width - w) / 2, wa.Top + (wa.Height - h) / 2);
-        bmp.Dispose();
-    }
-
-    string LauncherCfgPath()
-    {
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), APP);
-        Directory.CreateDirectory(dir);
-        return Path.Combine(dir, "launcher.txt");
-    }
-
-    void LoadLauncher()
-    {
-        launcherNames.Clear();
-        launcherPaths.Clear();
-        try
-        {
-            foreach (string line in File.ReadAllLines(LauncherCfgPath()))
-            {
-                int eq = line.IndexOf('=');
-                if (eq <= 0) continue;
-                launcherNames.Add(line.Substring(0, eq).Trim());
-                launcherPaths.Add(line.Substring(eq + 1).Trim());
-            }
-        }
-        catch { }
-        if (launcherNames.Count == 0)
-        {
-            launcherNames.Add("记事本"); launcherPaths.Add("notepad.exe");
-            launcherNames.Add("计算器"); launcherPaths.Add("calc.exe");
-            launcherNames.Add("资源管理器"); launcherPaths.Add("explorer.exe");
-            launcherNames.Add("画图"); launcherPaths.Add("mspaint.exe");
-            SaveLauncher();
-        }
-    }
-
-    void SaveLauncher()
-    {
-        try
-        {
-            System.Text.StringBuilder sb = new System.Text.StringBuilder();
-            for (int i = 0; i < launcherNames.Count; i++)
-                sb.AppendLine(launcherNames[i] + "=" + launcherPaths[i]);
-            File.WriteAllText(LauncherCfgPath(), sb.ToString());
-        }
-        catch { }
-    }
-
-    void EditLauncher()
-    {
-        try { Process.Start("notepad.exe", LauncherCfgPath()); } catch { }
-    }
-
     // ---------- P/Invoke ----------
     [StructLayout(LayoutKind.Sequential)]
     struct SP_DEVICE_INTERFACE_DATA
@@ -937,25 +725,6 @@ class App : ApplicationContext
         public ushort NumberFeatureButtonCaps;
         public ushort NumberFeatureValueCaps;
         public ushort NumberFeatureDataIndices;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct XINPUT_GAMEPAD
-    {
-        public ushort wButtons;
-        public byte bLeftTrigger;
-        public byte bRightTrigger;
-        public short sThumbLX;
-        public short sThumbLY;
-        public short sThumbRX;
-        public short sThumbRY;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct XINPUT_STATE
-    {
-        public uint dwPacketNumber;
-        public XINPUT_GAMEPAD Gamepad;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -1009,14 +778,6 @@ class App : ApplicationContext
     static extern IntPtr CreateEvent(IntPtr sa, bool manualReset, bool initialState, string name);
     [DllImport("kernel32")]
     static extern uint WaitForSingleObject(IntPtr h, uint ms);
-    [DllImport("kernel32", CharSet = CharSet.Unicode)]
-    static extern IntPtr LoadLibrary(string name);
-    [DllImport("kernel32")]
-    static extern IntPtr GetProcAddress(IntPtr hModule, IntPtr procName);
-    [DllImport("xinput1_4.dll")]
-    static extern int XInputGetState(int slot, out XINPUT_STATE state);
-    [DllImport("xinput1_3.dll", EntryPoint = "XInputGetState")]
-    static extern int XInputGetState13(int slot, out XINPUT_STATE state);
     [DllImport("xinput1_4.dll")]
     static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
     [DllImport("xinput1_3.dll", EntryPoint = "XInputGetBatteryInformation")]
