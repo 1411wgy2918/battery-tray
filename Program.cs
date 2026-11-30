@@ -177,7 +177,7 @@ class App : ApplicationContext
         // 自动调节：1080p@100% 下单条横条 64px 长，随系统 DPI 等比缩放
         float s;
         using (Graphics m = Graphics.FromHwnd(IntPtr.Zero)) s = m.DpiX / 96f;
-        int len = (int)(64 * s), bh = (int)(10 * s), gap = (int)(10 * s), pad = (int)(10 * s);
+        int len = (int)(64 * s), bh = (int)(5 * s), gap = (int)(10 * s), pad = (int)(10 * s);
         int W = len * 2 + gap + pad * 2, H = bh + pad * 2;
         Bitmap bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
         using (Graphics g = Graphics.FromImage(bmp))
@@ -201,13 +201,22 @@ class App : ApplicationContext
         CheckWarn();
     }
 
-    // 横条：半透明白底槽 + 按比例白色填充（左=鼠标，右=手柄）
+    static Color BarColor(int pct)
+    {
+        if (pct > 75) return Color.FromArgb(34, 197, 94);
+        if (pct > 50) return Color.FromArgb(250, 204, 21);
+        if (pct > 25) return Color.FromArgb(249, 115, 22);
+        return Color.FromArgb(239, 68, 68);
+    }
+
+    // 横条：彩色底槽（按电量四色分级）+ 白色按比例填充（左=鼠标，右=手柄）
     static void DrawBar(Graphics g, int x, int y, int len, int h, int pct)
     {
         int r = h / 2;
-        using (GraphicsPath track = RoundRect(x, y, len, h, r))
-        using (SolidBrush dim = new SolidBrush(Color.FromArgb(85, 255, 255, 255)))
-            g.FillPath(dim, track);
+        Color track = pct < 0 ? Color.FromArgb(70, 148, 156, 170) : Color.FromArgb(115, BarColor(pct));
+        using (GraphicsPath tp = RoundRect(x, y, len, h, r))
+        using (SolidBrush dim = new SolidBrush(track))
+            g.FillPath(dim, tp);
         if (pct < 0) return;
         int w = len * pct / 100;
         if (w < r * 2) w = r * 2;
