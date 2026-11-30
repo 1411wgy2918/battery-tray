@@ -5,6 +5,7 @@
 //     /out:BatteryTray.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll Program.cs
 // C# 5 语法（兼容旧 csc）。
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -26,8 +27,6 @@ static class Program
 
 class App : ApplicationContext
 {
-    const int MOUSE_VID_USB = 0x248A;
-    const int MOUSE_VID_24G = 0x249A;
     const string APP = "BatteryTray";
 
     NotifyIcon tray;
@@ -305,51 +304,93 @@ class App : ApplicationContext
         }
     }
 
-    // ---------- 鼠标电量（HID 0xC2） ----------
+    // ---------- 鼠标电量（HID 0xC2，多接口轮询） ----------
+    string goodPath;   // 上次有应答的接口路径，优先重试
     void MouseLoop()
     {
         while (!stop)
         {
-            IntPtr h = OpenMouse();
-            if (h == IntPtr.Zero) { Nap(5000); continue; }
-            try
+            List<string> paths = EnumMousePaths(goodPath);
+            if (paths.Count == 0) { Nap(5000); continue; }
+            bool sticky = false;
+            foreach (string path in paths)
             {
-                byte[] q = new byte[33];
-                q[1] = 0x10;
-                int sum = 0;
-                for (int i = 5; i <= 31; i++) sum += q[i];
-                q[32] = (byte)(sum & 0xFF);
-                int w;
-                WriteFile(h, q, 33, out w, IntPtr.Zero);
-                byte[] buf = new byte[64];
-                while (!stop)
-                {
-                    int n;
-                    if (!ReadFile(h, buf, buf.Length, out n, IntPtr.Zero) || n <= 0) break;
-                    int off = -1;
-                    if (n >= 4 && buf[0] == 0x00 && buf[1] == 0xC2) off = 1;
-                    else if (n >= 3 && buf[0] == 0xC2) off = 0;
-                    if (off >= 0)
-                    {
-                        int pct = buf[off + 2];
-                        if (pct > 0 && pct <= 100) mousePct = pct;
-                    }
-                }
+                if (stop) return;
+                if (TryPath(path)) { goodPath = path; sticky = true; break; }
             }
-            catch { }
-            CloseHandle(h);
-            int wait = interval * 1000;
-            Nap(wait > 5000 ? wait : 5000);
+            if (!stop) Nap(sticky ? 2000 : 5000);
         }
     }
 
-    static IntPtr OpenMouse()
+    // 打开接口读取：25 秒无任何数据视为非厂方接口 → 换下一个；
+    // 一旦有应答（0x10 回包）则认定接口正确，最长驻留 10 分钟等 0xC2。
+    bool TryPath(string path)
     {
+        IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0x4000000, IntPtr.Zero);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
+        bool any = false;
+        try
+        {
+            byte[] q = new byte[33];
+            q[1] = 0x10;
+            int sum = 0;
+            for (int i = 5; i <= 31; i++) sum += q[i];
+            q[32] = (byte)(sum & 0xFF);
+            int w;
+            WriteFile(h, q, 33, out w, IntPtr.Zero);
+            byte[] buf = new byte[64];
+            while (!stop)
+            {
+                int n = ReadTimeout(h, buf, any ? 600000 : 25000);
+                if (n <= 0) break;
+                any = true;
+                int off = -1;
+                if (n >= 4 && buf[0] == 0x00 && buf[1] == 0xC2) off = 1;
+                else if (n >= 3 && buf[0] == 0xC2) off = 0;
+                if (off >= 0)
+                {
+                    int pct = buf[off + 2];
+                    if (pct > 0 && pct <= 100) { mousePct = pct; return true; }
+                }
+            }
+        }
+        catch { }
+        CloseHandle(h);
+        return any;
+    }
+
+    // 返回：>0 读取字节数，0 超时，-1 错误
+    int ReadTimeout(IntPtr h, byte[] buf, int ms)
+    {
+        OVERLAPPED ov = new OVERLAPPED();
+        ov.hEvent = CreateEvent(IntPtr.Zero, true, false, null);
+        if (ov.hEvent == IntPtr.Zero) return -1;
+        try
+        {
+            int n;
+            bool ok = ReadFile(h, buf, buf.Length, out n, ref ov);
+            if (!ok)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 997) return -1;
+                uint r = WaitForSingleObject(ov.hEvent, (uint)ms);
+                if (r == 258) { CancelIoEx(h, IntPtr.Zero); return 0; }
+                if (r != 0) return -1;
+            }
+            if (!GetOverlappedResult(h, ref ov, out n, false)) return -1;
+            return n;
+        }
+        finally { CloseHandle(ov.hEvent); }
+    }
+
+    static List<string> EnumMousePaths(string good)
+    {
+        List<string> prefer = new List<string>();
+        List<string> others = new List<string>();
         Guid hidGuid;
         HidD_GetHidGuid(out hidGuid);
         IntPtr set = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, 0x12);
-        if (set == IntPtr.Zero) return IntPtr.Zero;
-        IntPtr result = IntPtr.Zero;
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return prefer;
         try
         {
             SP_DEVICE_INTERFACE_DATA ifd = new SP_DEVICE_INTERFACE_DATA();
@@ -368,26 +409,20 @@ class App : ApplicationContext
                         continue;
                     string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
                     if (path == null) continue;
-                    IntPtr h = CreateFile(path, 0xC0000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
-                    if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
-                    HIDD_ATTRIBUTES attrs;
-                    attrs.cbSize = Marshal.SizeOf(typeof(HIDD_ATTRIBUTES));
-                    if (!HidD_GetAttributes(h, out attrs)) { CloseHandle(h); continue; }
-                    if (attrs.VendorID == MOUSE_VID_USB || attrs.VendorID == MOUSE_VID_24G)
-                    {
-                        bool prefer = path.IndexOf("mi_02", StringComparison.OrdinalIgnoreCase) >= 0
-                                   || path.IndexOf("col02", StringComparison.OrdinalIgnoreCase) >= 0;
-                        if (prefer) { if (result != IntPtr.Zero) CloseHandle(result); result = h; continue; }
-                        if (result == IntPtr.Zero) result = h; else CloseHandle(h);
-                    }
-                    else CloseHandle(h);
+                    if (path.IndexOf("VID_248A", StringComparison.OrdinalIgnoreCase) < 0
+                     && path.IndexOf("VID_249A", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (good != null && path == good) prefer.Insert(0, path);
+                    else if (path.IndexOf("mi_02", StringComparison.OrdinalIgnoreCase) >= 0
+                          || path.IndexOf("col02", StringComparison.OrdinalIgnoreCase) >= 0) prefer.Add(path);
+                    else others.Add(path);
                 }
                 finally { Marshal.FreeHGlobal(detail); }
             }
         }
         catch { }
         SetupDiDestroyDeviceInfoList(set);
-        return result;
+        prefer.AddRange(others);
+        return prefer;
     }
 
     // ---------- 手柄电量（XInput） ----------
@@ -419,15 +454,6 @@ class App : ApplicationContext
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    struct HIDD_ATTRIBUTES
-    {
-        public int cbSize;
-        public ushort VendorID;
-        public ushort ProductID;
-        public ushort VersionNumber;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
     struct XINPUT_BATTERY_INFORMATION
     {
         public byte BatteryType;
@@ -436,8 +462,17 @@ class App : ApplicationContext
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 3)] public byte[] r2;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct OVERLAPPED
+    {
+        public IntPtr Internal;
+        public IntPtr InternalHigh;
+        public int Offset;
+        public int OffsetHigh;
+        public IntPtr hEvent;
+    }
+
     [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid guid);
-    [DllImport("hid.dll")] static extern bool HidD_GetAttributes(IntPtr h, out HIDD_ATTRIBUTES attrs);
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr w, int f);
     [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -452,7 +487,17 @@ class App : ApplicationContext
     [DllImport("kernel32", SetLastError = true)]
     static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, IntPtr ov);
     [DllImport("kernel32", SetLastError = true)]
+    static extern bool ReadFile(IntPtr h, byte[] buf, int n, out int read, ref OVERLAPPED ov);
+    [DllImport("kernel32", SetLastError = true)]
     static extern bool WriteFile(IntPtr h, byte[] buf, int n, out int written, IntPtr ov);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool GetOverlappedResult(IntPtr h, ref OVERLAPPED ov, out int n, bool wait);
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool CancelIoEx(IntPtr h, IntPtr ov);
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr CreateEvent(IntPtr sa, bool manualReset, bool initialState, string name);
+    [DllImport("kernel32")]
+    static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
     [DllImport("xinput1_4.dll")]
     static extern int XInputGetBatteryInformation(int slot, byte type, out XINPUT_BATTERY_INFORMATION info);
