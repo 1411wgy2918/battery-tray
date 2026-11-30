@@ -110,12 +110,12 @@ class App : ApplicationContext
     {
         if (!force && mousePct == shownM && padPct == shownP) return;
         shownM = mousePct; shownP = padPct;
-        Bitmap bmp = new Bitmap(64, 32);
+        Bitmap bmp = new Bitmap(32, 32);
         using (Graphics g = Graphics.FromImage(bmp))
         {
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            DrawBar(g, 3, mousePct);
+            DrawBar(g, 5, mousePct);
             DrawBar(g, 19, padPct);
         }
         IntPtr h = bmp.GetHicon();
@@ -153,17 +153,19 @@ class App : ApplicationContext
 
     static string Fmt(int pct) { return pct < 0 ? "未知" : pct + "%"; }
 
-    // 纯色长条：无描边、无正极凸头；半透明底槽 + 按比例彩色填充
+    // 仿系统自带电池图标：白色描边 + 右侧凸头 + 按比例填充（原生图标尺寸）
     static void DrawBar(Graphics g, int y, int pct)
     {
-        using (GraphicsPath track = RoundRect(2, y, 55, 10, 4))
-        using (SolidBrush dim = new SolidBrush(Color.FromArgb(90, 255, 255, 255)))
-            g.FillPath(dim, track);
+        using (Pen pen = new Pen(Color.FromArgb(240, 255, 255, 255), 1.4f))
+        using (GraphicsPath outline = RoundRect(2, y, 23, 9, 2))
+            g.DrawPath(pen, outline);
+        using (SolidBrush nub = new SolidBrush(Color.FromArgb(240, 255, 255, 255)))
+            g.FillRectangle(nub, 26, y + 2, 2, 5);
         if (pct < 0) return;
-        int w = 1 + 53 * pct / 100;
-        using (GraphicsPath fill = RoundRect(2, y, w, 10, 4))
-        using (SolidBrush br = new SolidBrush(BarColor(pct)))
-            g.FillPath(br, fill);
+        int w = 22 * pct / 100;
+        if (w < 2) w = 2;
+        using (SolidBrush br = new SolidBrush(Color.FromArgb(240, 255, 255, 255)))
+            g.FillRectangle(br, 4, y + 2, w, 5);
     }
 
     static GraphicsPath RoundRect(int x, int y, int w, int h, int r)
